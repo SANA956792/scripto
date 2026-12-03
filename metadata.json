@@ -1,0 +1,6 @@
+{
+  "name": "VoiceScript Studio",
+  "description": "AI-powered Malayalam and English voice-to-script studio with lossless proofreading, scene separation, and multi-format export.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
