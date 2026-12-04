@@ -3701,8 +3701,13 @@ async function createAppServer() {
   // Mount Vite middleware in development, static dist in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const hmrEnabled = process.env.DISABLE_HMR !== 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrEnabled,
+        ws: hmrEnabled ? undefined : false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

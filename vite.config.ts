@@ -95,6 +95,26 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'disable-vite-hmr-socket-when-disabled',
+        apply: 'serve',
+        transform(code: string, id: string) {
+          if (
+            process.env.DISABLE_HMR === 'true' &&
+            (id.endsWith('/vite/dist/client/client.mjs') ||
+              id.endsWith('\\vite\\dist\\client\\client.mjs'))
+          ) {
+            return {
+              code: code.replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* Vite HMR WebSocket disabled via DISABLE_HMR=true */'
+              ),
+              map: null,
+            };
+          }
+          return null;
+        },
+      },
     ],
     resolve: {
       alias: {
@@ -103,6 +123,7 @@ export default defineConfig(() => {
     },
     server: {
       hmr: process.env.DISABLE_HMR !== 'true',
+      ws: process.env.DISABLE_HMR === 'true' ? (false as const) : undefined,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
