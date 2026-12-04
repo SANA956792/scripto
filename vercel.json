@@ -1,5 +1,22 @@
 {
+  "functions": {
+    "api/**/*.ts": {
+      "includeFiles": "public/**"
+    }
+  },
   "rewrites": [
+    {
+      "source": "/api/auth/config",
+      "destination": "/api/auth/config"
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/manifest.webmanifest",
+      "destination": "/api/index"
+    },
     {
       "source": "/((?!api/|assets/|manifest\\.webmanifest|push-sw\\.js|offline\\.html|sw\\.js|workbox-.*\\.js).*)",
       "destination": "/index.html"

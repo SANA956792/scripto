@@ -21,6 +21,11 @@ export interface SupabaseEnvStatus {
 let cachedServerClient: SupabaseClient | null = null;
 let cachedSignature = '';
 
+function cleanEnvValue(candidate: unknown): string {
+  if (typeof candidate !== 'string') return '';
+  return candidate.trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
 function isValidHttpUrl(candidate: string): boolean {
   if (!candidate) return false;
   try {
@@ -29,6 +34,15 @@ function isValidHttpUrl(candidate: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isValidKeyString(candidate: string): boolean {
+  if (!candidate) return false;
+  const lower = candidate.toLowerCase();
+  if (lower === 'undefined' || lower === 'null' || candidate.startsWith('MY_')) {
+    return false;
+  }
+  return candidate.length >= 16;
 }
 
 function sanitizeUrlForLog(input: RequestInfo | URL): string {
@@ -46,18 +60,48 @@ function sanitizeUrlForLog(input: RequestInfo | URL): string {
   }
 }
 
-function createServerDiagnosticFetch(apiKey: string): typeof fetch {
+function isSupabaseTarget(input: RequestInfo | URL, supabaseUrl: string): boolean {
+  try {
+    const raw =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return new URL(raw).origin === new URL(supabaseUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+function createServerDiagnosticFetch(
+  supabaseUrl: string,
+  apiKey: string
+): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const headers = new Headers(
-      init?.headers ?? (input instanceof Request ? input.headers : undefined)
+      input instanceof Request ? input.headers : undefined
     );
-    if (!headers.has('apikey') && apiKey) {
-      headers.set('apikey', apiKey);
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers.set(key, value);
+      });
+    }
+
+    if (isSupabaseTarget(input, supabaseUrl)) {
+      const existingApiKey = (headers.get('apikey') || '').trim();
+      if (
+        !existingApiKey ||
+        existingApiKey === 'undefined' ||
+        existingApiKey === 'null'
+      ) {
+        headers.set('apikey', apiKey);
+      }
     }
 
     const safeTarget = sanitizeUrlForLog(input);
-    const hasApiKey = headers.has('apikey');
-    const hasAuthorization = headers.has('Authorization');
+    const hasApiKey = Boolean((headers.get('apikey') || '').trim());
+    const hasAuthorization = Boolean((headers.get('Authorization') || '').trim());
 
     const response = await fetch(input, {
       ...init,
@@ -78,24 +122,24 @@ function createServerDiagnosticFetch(apiKey: string): typeof fetch {
 }
 
 export function getSupabaseEnvStatus(): SupabaseEnvStatus {
-  const url = (
+  const url = cleanEnvValue(
     process.env.SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    ''
-  ).trim();
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ''
+  ).replace(/\/+$/, '');
 
-  const anonKey = (
+  const anonKey = cleanEnvValue(
     process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    ''
-  ).trim();
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      ''
+  );
 
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const serviceRoleKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY || '');
 
   const missing: string[] = [];
   const urlValid = isValidHttpUrl(url);
@@ -106,30 +150,41 @@ export function getSupabaseEnvStatus(): SupabaseEnvStatus {
     missing.push('SUPABASE_URL (invalid URL format)');
   }
 
+  let anonKeyValid = isValidKeyString(anonKey);
   if (!anonKey) {
     missing.push('SUPABASE_ANON_KEY');
+  } else if (anonKey.startsWith('sb_secret_')) {
+    anonKeyValid = false;
+    missing.push('SUPABASE_ANON_KEY (cannot be an sb_secret_ key)');
+  } else if (!anonKeyValid) {
+    missing.push('SUPABASE_ANON_KEY (invalid key format)');
   }
 
+  const serviceRoleValid = isValidKeyString(serviceRoleKey);
   if (!serviceRoleKey) {
     missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  } else if (serviceRoleKey.startsWith('sb_publishable_')) {
+    missing.push('SUPABASE_SERVICE_ROLE_KEY (cannot be an sb_publishable_ key)');
+  } else if (!serviceRoleValid) {
+    missing.push('SUPABASE_SERVICE_ROLE_KEY (invalid key format)');
   }
 
-  const configured = Boolean(urlValid && anonKey);
+  const configured = Boolean(urlValid && anonKeyValid);
   let error: string | undefined;
 
   if (!configured) {
     error = `Supabase Auth server environment variables are missing or invalid: ${missing.join(', ')}.`;
-  } else if (!serviceRoleKey) {
+  } else if (!serviceRoleKey || !serviceRoleValid) {
     error =
-      'SUPABASE_SERVICE_ROLE_KEY is not set on the server. Add it in your environment variables for full server-side verification.';
+      'SUPABASE_SERVICE_ROLE_KEY is missing or invalid on the server. Add it in your environment variables for full server-side verification.';
   }
 
   return {
     url: urlValid ? url : '',
-    anonKey,
-    serviceRoleKey,
+    anonKey: anonKeyValid ? anonKey : '',
+    serviceRoleKey: serviceRoleValid ? serviceRoleKey : '',
     configured,
-    serviceRoleConfigured: Boolean(serviceRoleKey),
+    serviceRoleConfigured: Boolean(serviceRoleValid && !serviceRoleKey.startsWith('sb_publishable_')),
     missing,
     error,
   };
@@ -175,7 +230,7 @@ function getSupabaseServerClient(): SupabaseClient {
         detectSessionInUrl: false,
       },
       global: {
-        fetch: createServerDiagnosticFetch(key),
+        fetch: createServerDiagnosticFetch(status.url, key),
       },
     });
     cachedSignature = signature;

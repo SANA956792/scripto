@@ -8,6 +8,11 @@ let initPromise: Promise<{
   configError?: string;
 }> | null = null;
 
+function cleanEnvValue(candidate: unknown): string {
+  if (typeof candidate !== 'string') return '';
+  return candidate.trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
 function isValidHttpUrl(candidate: string): boolean {
   if (!candidate) return false;
   try {
@@ -18,6 +23,18 @@ function isValidHttpUrl(candidate: string): boolean {
   }
 }
 
+function isUsablePublicKey(candidate: string): boolean {
+  if (!candidate) return false;
+  const lower = candidate.toLowerCase();
+  if (lower === 'undefined' || lower === 'null' || candidate.startsWith('MY_')) {
+    return false;
+  }
+  if (candidate.startsWith('sb_secret_')) {
+    return false;
+  }
+  return true;
+}
+
 function sanitizeUrlForLog(input: RequestInfo | URL): string {
   try {
     const raw =
@@ -26,35 +43,73 @@ function sanitizeUrlForLog(input: RequestInfo | URL): string {
         : input instanceof URL
           ? input.toString()
           : input.url;
-    const parsed = new URL(raw, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    const parsed = new URL(
+      raw,
+      typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+    );
     return `${parsed.origin}${parsed.pathname}`;
   } catch {
     return '[invalid-url]';
   }
 }
 
+function isSupabaseTarget(input: RequestInfo | URL, supabaseUrl: string): boolean {
+  try {
+    const raw =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const targetOrigin = new URL(
+      raw,
+      typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+    ).origin;
+    const expectedOrigin = new URL(supabaseUrl).origin;
+    return targetOrigin === expectedOrigin;
+  } catch {
+    return false;
+  }
+}
+
 function readEnvConfig(): { url: string; anonKey: string } {
-  const url = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = (
+  const url = cleanEnvValue(import.meta.env.VITE_SUPABASE_URL);
+  const anonKey = cleanEnvValue(
     import.meta.env.VITE_SUPABASE_ANON_KEY ||
-    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    ''
-  ).trim();
+      import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      ''
+  );
   return { url, anonKey };
 }
 
-function createDiagnosticSupabaseFetch(anonKey: string): typeof fetch {
+function createDiagnosticSupabaseFetch(
+  supabaseUrl: string,
+  anonKey: string
+): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const headers = new Headers(
-      init?.headers ?? (input instanceof Request ? input.headers : undefined)
+      input instanceof Request ? input.headers : undefined
     );
-    if (!headers.has('apikey') && anonKey) {
-      headers.set('apikey', anonKey);
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers.set(key, value);
+      });
+    }
+
+    if (isSupabaseTarget(input, supabaseUrl)) {
+      const existingApiKey = (headers.get('apikey') || '').trim();
+      if (
+        !existingApiKey ||
+        existingApiKey === 'undefined' ||
+        existingApiKey === 'null'
+      ) {
+        headers.set('apikey', anonKey);
+      }
     }
 
     const safeTarget = sanitizeUrlForLog(input);
-    const hasApiKey = headers.has('apikey');
-    const hasAuthorization = headers.has('Authorization');
+    const hasApiKey = Boolean((headers.get('apikey') || '').trim());
+    const hasAuthorization = Boolean((headers.get('Authorization') || '').trim());
 
     const response = await fetch(input, {
       ...init,
@@ -75,7 +130,8 @@ function createDiagnosticSupabaseFetch(anonKey: string): typeof fetch {
 }
 
 function buildSupabaseClient(url: string, anonKey: string): SupabaseClient {
-  return createClient(url, anonKey, {
+  const normalizedUrl = url.replace(/\/+$/, '');
+  return createClient(normalizedUrl, anonKey, {
     auth: {
       persistSession: true,
       autoRefreshToken: true,
@@ -84,7 +140,7 @@ function buildSupabaseClient(url: string, anonKey: string): SupabaseClient {
       storageKey: 'scripto-supabase-auth',
     },
     global: {
-      fetch: createDiagnosticSupabaseFetch(anonKey),
+      fetch: createDiagnosticSupabaseFetch(normalizedUrl, anonKey),
     },
   });
 }
@@ -94,12 +150,16 @@ export function getSupabaseClient(): SupabaseClient | null {
     return cachedClient;
   }
   const envCfg = readEnvConfig();
-  if (isValidHttpUrl(envCfg.url) && envCfg.anonKey) {
+  if (isValidHttpUrl(envCfg.url) && isUsablePublicKey(envCfg.anonKey)) {
     cachedConfig = envCfg;
     cachedClient = buildSupabaseClient(envCfg.url, envCfg.anonKey);
     return cachedClient;
   }
-  if (cachedConfig && isValidHttpUrl(cachedConfig.url) && cachedConfig.anonKey) {
+  if (
+    cachedConfig &&
+    isValidHttpUrl(cachedConfig.url) &&
+    isUsablePublicKey(cachedConfig.anonKey)
+  ) {
     cachedClient = buildSupabaseClient(cachedConfig.url, cachedConfig.anonKey);
     return cachedClient;
   }
@@ -201,11 +261,10 @@ export async function initSupabaseClient(): Promise<{
         };
       }
 
-      const url = typeof data.url === 'string' ? data.url.trim() : '';
-      const anonKey =
-        typeof data.anonKey === 'string' ? data.anonKey.trim() : '';
+      const url = cleanEnvValue(data.url);
+      const anonKey = cleanEnvValue(data.anonKey);
 
-      if (!isValidHttpUrl(url) || !anonKey) {
+      if (!isValidHttpUrl(url) || !isUsablePublicKey(anonKey)) {
         return {
           client: null,
           configured: false,

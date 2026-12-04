@@ -32,8 +32,16 @@ export const requireAuth = async (
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
+  let verifiedUser: VerifiedSupabaseUser;
   try {
-    const verifiedUser = await verifySupabaseAccessToken(token);
+    verifiedUser = await verifySupabaseAccessToken(token);
+  } catch (error) {
+    console.error('Error verifying Supabase access token:', error);
+    res.status(401).json({ error: 'Invalid or expired authentication session.' });
+    return;
+  }
+
+  try {
     req.user = verifiedUser;
     const profile = await getOrCreateProfile(
       verifiedUser.uid,
@@ -45,7 +53,12 @@ export const requireAuth = async (
     req.profile = profile;
     next();
   } catch (error) {
-    console.error('Error verifying Supabase access token:', error);
-    res.status(401).json({ error: 'Invalid or expired authentication session.' });
+    console.error('Database error loading authenticated user profile:', error);
+    const message =
+      error instanceof Error &&
+      error.message.includes('PostgreSQL database is not configured')
+        ? error.message
+        : 'Unable to load user profile from database.';
+    res.status(500).json({ error: message });
   }
 };
