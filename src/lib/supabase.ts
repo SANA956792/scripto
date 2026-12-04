@@ -13,13 +13,22 @@ function cleanEnvValue(candidate: unknown): string {
   return candidate.trim().replace(/^['"]|['"]$/g, '').trim();
 }
 
-function isValidHttpUrl(candidate: string): boolean {
-  if (!candidate) return false;
+function normalizeSupabaseBaseUrl(candidate: unknown): string {
+  const cleaned = cleanEnvValue(candidate);
+  if (!cleaned) return '';
   try {
-    const parsed = new URL(candidate);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    if (parsed.pathname && parsed.pathname !== '/') {
+      console.warn(
+        `[supabase-client] Stripped unexpected path "${parsed.pathname}" from Supabase URL; using base origin "${parsed.origin}".`
+      );
+    }
+    return parsed.origin;
   } catch {
-    return false;
+    return '';
   }
 }
 
@@ -73,7 +82,7 @@ function isSupabaseTarget(input: RequestInfo | URL, supabaseUrl: string): boolea
 }
 
 function readEnvConfig(): { url: string; anonKey: string } {
-  const url = cleanEnvValue(import.meta.env.VITE_SUPABASE_URL);
+  const url = normalizeSupabaseBaseUrl(import.meta.env.VITE_SUPABASE_URL);
   const anonKey = cleanEnvValue(
     import.meta.env.VITE_SUPABASE_ANON_KEY ||
       import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
@@ -130,8 +139,11 @@ function createDiagnosticSupabaseFetch(
 }
 
 function buildSupabaseClient(url: string, anonKey: string): SupabaseClient {
-  const normalizedUrl = url.replace(/\/+$/, '');
-  return createClient(normalizedUrl, anonKey, {
+  const baseOrigin = normalizeSupabaseBaseUrl(url);
+  if (!baseOrigin) {
+    throw new Error('Invalid Supabase base URL.');
+  }
+  return createClient(baseOrigin, anonKey, {
     auth: {
       persistSession: true,
       autoRefreshToken: true,
@@ -140,7 +152,7 @@ function buildSupabaseClient(url: string, anonKey: string): SupabaseClient {
       storageKey: 'scripto-supabase-auth',
     },
     global: {
-      fetch: createDiagnosticSupabaseFetch(normalizedUrl, anonKey),
+      fetch: createDiagnosticSupabaseFetch(baseOrigin, anonKey),
     },
   });
 }
@@ -150,18 +162,17 @@ export function getSupabaseClient(): SupabaseClient | null {
     return cachedClient;
   }
   const envCfg = readEnvConfig();
-  if (isValidHttpUrl(envCfg.url) && isUsablePublicKey(envCfg.anonKey)) {
+  if (envCfg.url && isUsablePublicKey(envCfg.anonKey)) {
     cachedConfig = envCfg;
     cachedClient = buildSupabaseClient(envCfg.url, envCfg.anonKey);
     return cachedClient;
   }
-  if (
-    cachedConfig &&
-    isValidHttpUrl(cachedConfig.url) &&
-    isUsablePublicKey(cachedConfig.anonKey)
-  ) {
-    cachedClient = buildSupabaseClient(cachedConfig.url, cachedConfig.anonKey);
-    return cachedClient;
+  if (cachedConfig) {
+    const normalizedCachedUrl = normalizeSupabaseBaseUrl(cachedConfig.url);
+    if (normalizedCachedUrl && isUsablePublicKey(cachedConfig.anonKey)) {
+      cachedClient = buildSupabaseClient(normalizedCachedUrl, cachedConfig.anonKey);
+      return cachedClient;
+    }
   }
   return null;
 }
@@ -261,10 +272,10 @@ export async function initSupabaseClient(): Promise<{
         };
       }
 
-      const url = cleanEnvValue(data.url);
+      const url = normalizeSupabaseBaseUrl(data.url);
       const anonKey = cleanEnvValue(data.anonKey);
 
-      if (!isValidHttpUrl(url) || !isUsablePublicKey(anonKey)) {
+      if (!url || !isUsablePublicKey(anonKey)) {
         return {
           client: null,
           configured: false,

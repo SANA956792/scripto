@@ -254,7 +254,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw error;
       }
       if (data?.url && typeof window !== 'undefined') {
-        window.location.assign(data.url);
+        const authUrl = new URL(data.url);
+        if (authUrl.pathname !== '/auth/v1/authorize') {
+          authUrl.pathname = '/auth/v1/authorize';
+        }
+        window.location.assign(authUrl.toString());
       }
     } catch (err: unknown) {
       setAuthError(formatSupabaseAuthError(err));

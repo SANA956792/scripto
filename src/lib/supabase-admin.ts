@@ -26,13 +26,22 @@ function cleanEnvValue(candidate: unknown): string {
   return candidate.trim().replace(/^['"]|['"]$/g, '').trim();
 }
 
-function isValidHttpUrl(candidate: string): boolean {
-  if (!candidate) return false;
+function normalizeSupabaseBaseUrl(candidate: unknown): {
+  origin: string;
+  strippedPath: string;
+} {
+  const cleaned = cleanEnvValue(candidate);
+  if (!cleaned) return { origin: '', strippedPath: '' };
   try {
-    const parsed = new URL(candidate);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { origin: '', strippedPath: '' };
+    }
+    const strippedPath =
+      parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return { origin: parsed.origin, strippedPath };
   } catch {
-    return false;
+    return { origin: '', strippedPath: '' };
   }
 }
 
@@ -122,12 +131,19 @@ function createServerDiagnosticFetch(
 }
 
 export function getSupabaseEnvStatus(): SupabaseEnvStatus {
-  const url = cleanEnvValue(
+  const rawUrl = cleanEnvValue(
     process.env.SUPABASE_URL ||
       process.env.VITE_SUPABASE_URL ||
       process.env.NEXT_PUBLIC_SUPABASE_URL ||
       ''
-  ).replace(/\/+$/, '');
+  );
+  const normalizedUrl = normalizeSupabaseBaseUrl(rawUrl);
+  if (normalizedUrl.strippedPath) {
+    console.warn(
+      `[supabase-admin] Stripped unexpected path "${normalizedUrl.strippedPath}" from SUPABASE_URL; using base origin "${normalizedUrl.origin}".`
+    );
+  }
+  const url = normalizedUrl.origin;
 
   const anonKey = cleanEnvValue(
     process.env.SUPABASE_ANON_KEY ||
@@ -142,9 +158,9 @@ export function getSupabaseEnvStatus(): SupabaseEnvStatus {
   const serviceRoleKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY || '');
 
   const missing: string[] = [];
-  const urlValid = isValidHttpUrl(url);
+  const urlValid = Boolean(url);
 
-  if (!url) {
+  if (!rawUrl) {
     missing.push('SUPABASE_URL');
   } else if (!urlValid) {
     missing.push('SUPABASE_URL (invalid URL format)');
