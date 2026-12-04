@@ -19,8 +19,8 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'VoiceScript Studio',
-          short_name: 'VoiceScript',
+          name: 'Scripto',
+          short_name: 'Scripto',
           description:
             'AI-powered Malayalam and English voice-to-script studio with lossless proofreading, scene separation, and multi-format export.',
           theme_color: '#4f46e5',
@@ -38,6 +38,8 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cacheId: 'scripto-pwa-v2',
+          cleanupOutdatedCaches: true,
           importScripts: ['/push-sw.js'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],

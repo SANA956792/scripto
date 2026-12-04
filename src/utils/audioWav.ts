@@ -140,14 +140,14 @@ export function buildAudioDownloadFilename(
   mimeType?: string,
   originalFilename?: string
 ): string {
-  const cleanedBase = (title || 'voicescript_voice')
+  const cleanedBase = (title || 'scripto_voice')
     .replace(/\.[^.]+$/, '')
     .replace(/[^\w\s\u0D00-\u0D7F-]/g, '')
     .trim()
     .replace(/\s+/g, '_')
     .slice(0, 64);
 
-  const baseName = cleanedBase || 'voicescript_voice';
+  const baseName = cleanedBase || 'scripto_voice';
 
   const origExtMatch = originalFilename?.trim().match(/(\.[a-z0-9]{2,5})$/i);
   if (origExtMatch) {

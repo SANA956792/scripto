@@ -448,7 +448,7 @@ const StudioShell: React.FC = () => {
           const failedRes = !meRes.ok ? meRes : projRes;
           const errBody = await failedRes.json().catch(() => ({}));
           throw new Error(
-            errBody.error || 'Failed to load VoiceScript Studio workspace.'
+            errBody.error || 'Failed to load Scripto workspace.'
           );
         }
         const meData: DashboardPayload = await meRes.json();
@@ -745,12 +745,12 @@ const StudioShell: React.FC = () => {
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-slate-50 dark:bg-slate-950">
         <img
           src={branding.logoUrl}
-          alt="VoiceScript Studio Logo"
+          alt="Scripto Logo"
           className="h-14 w-auto max-w-[180px] object-contain"
         />
         <div className="flex items-center gap-3 text-sm font-medium text-slate-600 dark:text-slate-300">
           <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
-          <span>Loading VoiceScript Studio...</span>
+          <span>Loading Scripto...</span>
         </div>
       </div>
     );
@@ -764,11 +764,11 @@ const StudioShell: React.FC = () => {
           <div className="flex items-center gap-3 shrink-0">
             <img
               src={branding.logoUrl}
-              alt="VoiceScript Studio Logo"
+              alt="Scripto Logo"
               className="h-9 w-auto max-w-[140px] object-contain shrink-0"
             />
             <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              VoiceScript Studio
+              Scripto
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -794,7 +794,7 @@ const StudioShell: React.FC = () => {
               <div className="mb-5 flex items-center">
                 <img
                   src={branding.logoUrl}
-                  alt="VoiceScript Studio"
+                  alt="Scripto"
                   className="h-14 w-auto max-w-[200px] object-contain"
                 />
               </div>
@@ -890,11 +890,11 @@ const StudioShell: React.FC = () => {
         <div className="flex h-16 items-center gap-3 border-b border-slate-200 px-5 dark:border-slate-800">
           <img
             src={branding.logoUrl}
-            alt="VoiceScript Studio Logo"
+            alt="Scripto Logo"
             className="h-9 w-auto max-w-[120px] object-contain shrink-0"
           />
           <span className="font-display text-base font-bold tracking-tight whitespace-nowrap truncate">
-            VoiceScript Studio
+            Scripto
           </span>
         </div>
 
@@ -956,11 +956,11 @@ const StudioShell: React.FC = () => {
               <div className="flex items-center gap-2.5 min-w-0">
                 <img
                   src={branding.logoUrl}
-                  alt="VoiceScript Studio Logo"
+                  alt="Scripto Logo"
                   className="h-8 w-auto max-w-[110px] object-contain shrink-0"
                 />
                 <span className="font-display text-base font-bold truncate">
-                  VoiceScript Studio
+                  Scripto
                 </span>
               </div>
               <button
@@ -1021,12 +1021,12 @@ const StudioShell: React.FC = () => {
             </button>
             <img
               src={branding.logoUrl}
-              alt="VoiceScript Studio Logo"
+              alt="Scripto Logo"
               className="h-7 w-auto max-w-[96px] object-contain shrink-0"
             />
             <div className="truncate text-sm font-medium text-slate-600 dark:text-slate-300">
               <span className="hidden sm:inline text-slate-400">
-                VoiceScript Studio /{' '}
+                Scripto /{' '}
               </span>
               <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {currentBreadcrumb}
@@ -1090,7 +1090,7 @@ const StudioShell: React.FC = () => {
                 <div className="flex items-center gap-4">
                   <img
                     src={branding.logoUrl}
-                    alt="VoiceScript Studio Logo"
+                    alt="Scripto Logo"
                     className="h-12 w-auto max-w-[160px] object-contain shrink-0"
                   />
                   <div>

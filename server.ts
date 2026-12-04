@@ -242,7 +242,7 @@ function sanitizeFilename(name: string): string {
     .replace(/[^\w\s\u0D00-\u0D7F-]/g, '')
     .trim()
     .replace(/\s+/g, '_');
-  return safe.slice(0, 64) || 'voicescript_export';
+  return safe.slice(0, 64) || 'scripto_export';
 }
 
 const MAX_LOGO_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -533,7 +533,7 @@ async function createAppServer() {
 
   // Public health check
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', service: 'VoiceScript Studio' });
+    res.json({ status: 'ok', service: 'Scripto' });
   });
 
   // Public Studio Branding endpoints (used across Login page, Header, Dashboard, Favicon, Manifest)
@@ -602,8 +602,8 @@ async function createAppServer() {
 
         const manifest = {
           id: '/',
-          name: 'VoiceScript Studio',
-          short_name: 'VoiceScript',
+          name: 'Scripto',
+          short_name: 'Scripto',
           description:
             'AI-powered Malayalam and English voice-to-script studio with lossless proofreading, scene separation, and multi-format export.',
           theme_color: '#4f46e5',
@@ -3422,7 +3422,7 @@ async function createAppServer() {
       try {
         const profile = req.profile!;
         const result = await sendPushPayloadToUser(profile.id, {
-          title: 'VoiceScript Studio',
+          title: 'Scripto',
           body: 'Push notifications are active on this device.',
           url: '/?section=scripts&tab=work',
           tag: `test-${Date.now()}`,
@@ -3700,7 +3700,7 @@ async function createAppServer() {
   attachLiveDictationWebSocket(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`VoiceScript Studio server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Scripto server listening on http://0.0.0.0:${PORT}`);
     startNotificationScheduler();
   });
 }

@@ -1,9 +1,9 @@
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'VoiceScript Studio',
+    title: 'Scripto',
     body: 'You have a scheduled reminder.',
     url: '/',
-    tag: 'voicescript-reminder',
+    tag: 'scripto-reminder',
   };
 
   try {
@@ -25,7 +25,7 @@ self.addEventListener('push', (event) => {
       body: payload.body,
       icon: '/api/branding/logo',
       badge: '/api/branding/logo',
-      tag: payload.tag || 'voicescript-reminder',
+      tag: payload.tag || 'scripto-reminder',
       renotify: false,
       requireInteraction: true,
       data: {

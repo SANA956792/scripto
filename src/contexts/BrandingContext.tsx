@@ -127,7 +127,7 @@ function syncDocumentBranding(state: BrandingState): void {
   const versionParam = encodeURIComponent(state.updatedAt || 'default');
   upsertHeadLink(
     'manifest',
-    `/api/branding/manifest.webmanifest?v=${versionParam}`
+    `/api/branding/manifest.webmanifest?app=scripto&v=${versionParam}`
   );
 
   let ogImage = document.head.querySelector<HTMLMetaElement>(

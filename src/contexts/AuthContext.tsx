@@ -54,7 +54,7 @@ async function performFetchWithRetry(
         return await fetch(input, init);
       } catch {
         throw new Error(
-          'Unable to connect to the VoiceScript Studio server. Please check your internet connection and try again.'
+          'Unable to connect to the Scripto server. Please check your internet connection and try again.'
         );
       }
     }
