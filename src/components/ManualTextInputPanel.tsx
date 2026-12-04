@@ -14,7 +14,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { auth } from '../lib/firebase';
 import {
   LANGUAGE_OPTIONS,
   LanguageMode,
@@ -412,13 +411,13 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
 
       if (
         useKeepalive &&
-        auth.currentUser &&
+        user &&
         (selectedProjectIdRef.current || scriptTextRef.current.trim())
       ) {
         void executeSerializedSave({ isAutoSave: true, keepalive: true });
       }
     },
-    [executeSerializedSave, persistLocalDraft]
+    [executeSerializedSave, persistLocalDraft, user]
   );
 
   const handleSelectProject = async (nextId: string | null) => {

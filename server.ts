@@ -22,6 +22,7 @@ import {
   workTasks,
 } from './src/db/schema.ts';
 import { AuthRequest, requireAuth } from './src/middleware/auth.ts';
+import { getPublicSupabaseConfig } from './src/lib/supabase-admin.ts';
 import {
   formatProfessionalScript,
   GeminiApiError,
@@ -534,6 +535,12 @@ async function createAppServer() {
   // Public health check
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'Scripto' });
+  });
+
+  // Public Supabase Auth configuration (anon key only; never exposes service role key)
+  app.get('/api/auth/config', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPublicSupabaseConfig());
   });
 
   // Public Studio Branding endpoints (used across Login page, Header, Dashboard, Favicon, Manifest)

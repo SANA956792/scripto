@@ -1,6 +1,8 @@
 import { NextFunction, Request, Response } from 'express';
-import { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import {
+  VerifiedSupabaseUser,
+  verifySupabaseAccessToken,
+} from '../lib/supabase-admin.ts';
 import { getOrCreateProfile } from '../db/users.ts';
 
 export interface ProfileRecord {
@@ -14,7 +16,7 @@ export interface ProfileRecord {
 }
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: VerifiedSupabaseUser;
   profile?: ProfileRecord;
 }
 
@@ -29,20 +31,21 @@ export const requireAuth = async (
     return;
   }
 
-  const token = authHeader.split('Bearer ')[1];
+  const token = authHeader.slice('Bearer '.length).trim();
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
+    const verifiedUser = await verifySupabaseAccessToken(token);
+    req.user = verifiedUser;
     const profile = await getOrCreateProfile(
-      decodedToken.uid,
-      decodedToken.email || '',
-      typeof decodedToken.name === 'string' ? decodedToken.name : undefined,
-      typeof decodedToken.picture === 'string' ? decodedToken.picture : undefined
+      verifiedUser.uid,
+      verifiedUser.email,
+      verifiedUser.displayName,
+      verifiedUser.photoUrl,
+      { emailVerified: verifiedUser.emailVerified }
     );
     req.profile = profile;
     next();
   } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
+    console.error('Error verifying Supabase access token:', error);
     res.status(401).json({ error: 'Invalid or expired authentication session.' });
   }
 };

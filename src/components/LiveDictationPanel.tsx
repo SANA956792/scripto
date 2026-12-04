@@ -25,7 +25,6 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { auth } from '../lib/firebase';
 import {
   CorrectionItem,
   LANGUAGE_OPTIONS,
@@ -190,7 +189,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   onProjectCreated,
   onRefresh,
 }) => {
-  const { apiFetch, signInWithGoogle, user } = useAuth();
+  const { apiFetch, signInWithGoogle, user, getAccessToken } = useAuth();
 
   // Voice typing toggle + live status
   const [voiceTypingEnabled, setVoiceTypingEnabled] = useState<boolean>(
@@ -584,15 +583,14 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         );
       }
 
-      const currentUser = auth.currentUser;
-      if (!currentUser) {
+      if (!user) {
         setErrorCategory('auth');
         throw new Error('Authentication required. Please sign in to start live dictation.');
       }
 
       let token: string;
       try {
-        token = await currentUser.getIdToken(forceRefreshToken);
+        token = await getAccessToken(forceRefreshToken);
       } catch {
         setErrorCategory(
           typeof navigator !== 'undefined' && !navigator.onLine
@@ -1218,7 +1216,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       );
       if (
         useKeepalive &&
-        auth.currentUser &&
+        user &&
         (activeProjIdRef.current || hasTextToSave)
       ) {
         void saveManualDraftToDb({
@@ -1228,7 +1226,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         });
       }
     },
-    [persistLocalDraft, saveManualDraftToDb]
+    [persistLocalDraft, saveManualDraftToDb, user]
   );
 
   // Automatic exponential-backoff retry when a background save fails

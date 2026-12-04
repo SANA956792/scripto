@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { profiles } from './schema.ts';
 
@@ -6,7 +6,8 @@ export async function getOrCreateProfile(
   uid: string,
   email: string,
   displayName?: string,
-  photoUrl?: string
+  photoUrl?: string,
+  options?: { emailVerified?: boolean }
 ) {
   try {
     const existing = await db
@@ -37,6 +38,34 @@ export async function getOrCreateProfile(
         return updated[0];
       }
       return current;
+    }
+
+    // Preserve existing user scripts/data when migrating an existing account by verified email
+    const normalizedEmail = email.trim().toLowerCase();
+    if (normalizedEmail && options?.emailVerified) {
+      const existingByEmail = await db
+        .select()
+        .from(profiles)
+        .where(sql`lower(${profiles.email}) = ${normalizedEmail}`)
+        .limit(1);
+
+      if (existingByEmail.length > 0) {
+        const current = existingByEmail[0];
+        const nextDisplayName = displayName ?? current.displayName;
+        const nextPhotoUrl = photoUrl ?? current.photoUrl;
+        const migrated = await db
+          .update(profiles)
+          .set({
+            uid,
+            email,
+            displayName: nextDisplayName,
+            photoUrl: nextPhotoUrl,
+            updatedAt: new Date(),
+          })
+          .where(eq(profiles.id, current.id))
+          .returning();
+        return migrated[0];
+      }
     }
 
     const result = await db

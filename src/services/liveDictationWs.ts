@@ -10,7 +10,7 @@ import {
   transcripts,
 } from '../db/schema.ts';
 import { getOrCreateProfile } from '../db/users.ts';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifySupabaseAccessToken } from '../lib/supabase-admin.ts';
 import {
   appendLiveParagraphChunk,
   organizeIntoCleanParagraphs,
@@ -447,9 +447,9 @@ export function attachLiveDictationWebSocket(server: http.Server) {
           const authPayload = parsed as unknown as ClientAuthPayload;
           let decoded;
           try {
-            decoded = await adminAuth.verifyIdToken(authPayload.token);
+            decoded = await verifySupabaseAccessToken(authPayload.token);
           } catch (tokenErr) {
-            console.error('WebSocket ID token verification failed:', tokenErr);
+            console.error('WebSocket access token verification failed:', tokenErr);
             sendJson({
               type: 'error',
               code: 'AUTH_EXPIRED',
@@ -463,8 +463,9 @@ export function attachLiveDictationWebSocket(server: http.Server) {
           const profile = await getOrCreateProfile(
             decoded.uid,
             decoded.email || '',
-            typeof decoded.name === 'string' ? decoded.name : undefined,
-            typeof decoded.picture === 'string' ? decoded.picture : undefined
+            decoded.displayName,
+            decoded.photoUrl,
+            { emailVerified: decoded.emailVerified }
           );
           profileId = profile.id;
 

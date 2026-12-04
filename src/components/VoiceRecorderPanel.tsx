@@ -14,7 +14,6 @@ import {
   Upload,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { auth } from '../lib/firebase';
 import {
   LANGUAGE_OPTIONS,
   LanguageMode,
@@ -68,7 +67,7 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
   initialProjectId,
   onSuccessNavigate,
 }) => {
-  const { apiFetch } = useAuth();
+  const { apiFetch, user, getAccessToken } = useAuth();
 
   // Target project & settings
   const [targetMode, setTargetMode] = useState<'new' | 'existing'>(
@@ -391,9 +390,7 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
     formData: FormData,
     forceRefreshToken = false
   ): Promise<{ recording: RecordingItem; projectId: string }> => {
-    await auth.authStateReady().catch(() => undefined);
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
+    if (!user) {
       throw new Error('Authentication required. Please sign in to upload audio.');
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -402,7 +399,7 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
       );
     }
 
-    const token = await currentUser.getIdToken(forceRefreshToken);
+    const token = await getAccessToken(forceRefreshToken);
 
     const runXhr = (bearerToken: string) =>
       new Promise<{ status: number; responseText: string; contentType: string }>(
@@ -449,7 +446,7 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
 
     let result = await runXhr(token);
     if (result.status === 401 && !forceRefreshToken) {
-      const freshToken = await currentUser.getIdToken(true);
+      const freshToken = await getAccessToken(true);
       result = await runXhr(freshToken);
     }
 
