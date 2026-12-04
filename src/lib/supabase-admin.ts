@@ -31,6 +31,52 @@ function isValidHttpUrl(candidate: string): boolean {
   }
 }
 
+function sanitizeUrlForLog(input: RequestInfo | URL): string {
+  try {
+    const raw =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+function createServerDiagnosticFetch(apiKey: string): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined)
+    );
+    if (!headers.has('apikey') && apiKey) {
+      headers.set('apikey', apiKey);
+    }
+
+    const safeTarget = sanitizeUrlForLog(input);
+    const hasApiKey = headers.has('apikey');
+    const hasAuthorization = headers.has('Authorization');
+
+    const response = await fetch(input, {
+      ...init,
+      headers,
+    });
+
+    if (!response.ok) {
+      console.error('[supabase-admin] Request failed', {
+        url: safeTarget,
+        status: response.status,
+        hasApiKey,
+        hasAuthorization,
+      });
+    }
+
+    return response;
+  };
+}
+
 export function getSupabaseEnvStatus(): SupabaseEnvStatus {
   const url = (
     process.env.SUPABASE_URL ||
@@ -127,6 +173,9 @@ function getSupabaseServerClient(): SupabaseClient {
         persistSession: false,
         autoRefreshToken: false,
         detectSessionInUrl: false,
+      },
+      global: {
+        fetch: createServerDiagnosticFetch(key),
       },
     });
     cachedSignature = signature;

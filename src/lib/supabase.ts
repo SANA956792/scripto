@@ -18,6 +18,21 @@ function isValidHttpUrl(candidate: string): boolean {
   }
 }
 
+function sanitizeUrlForLog(input: RequestInfo | URL): string {
+  try {
+    const raw =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const parsed = new URL(raw, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
 function readEnvConfig(): { url: string; anonKey: string } {
   const url = (import.meta.env.VITE_SUPABASE_URL || '').trim();
   const anonKey = (
@@ -28,6 +43,37 @@ function readEnvConfig(): { url: string; anonKey: string } {
   return { url, anonKey };
 }
 
+function createDiagnosticSupabaseFetch(anonKey: string): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined)
+    );
+    if (!headers.has('apikey') && anonKey) {
+      headers.set('apikey', anonKey);
+    }
+
+    const safeTarget = sanitizeUrlForLog(input);
+    const hasApiKey = headers.has('apikey');
+    const hasAuthorization = headers.has('Authorization');
+
+    const response = await fetch(input, {
+      ...init,
+      headers,
+    });
+
+    if (!response.ok) {
+      console.error('[supabase-client] Request failed', {
+        url: safeTarget,
+        status: response.status,
+        hasApiKey,
+        hasAuthorization,
+      });
+    }
+
+    return response;
+  };
+}
+
 function buildSupabaseClient(url: string, anonKey: string): SupabaseClient {
   return createClient(url, anonKey, {
     auth: {
@@ -36,6 +82,9 @@ function buildSupabaseClient(url: string, anonKey: string): SupabaseClient {
       detectSessionInUrl: true,
       flowType: 'pkce',
       storageKey: 'scripto-supabase-auth',
+    },
+    global: {
+      fetch: createDiagnosticSupabaseFetch(anonKey),
     },
   });
 }
