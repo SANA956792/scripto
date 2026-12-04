@@ -8,58 +8,121 @@ export interface VerifiedSupabaseUser {
   emailVerified: boolean;
 }
 
+export interface SupabaseEnvStatus {
+  url: string;
+  anonKey: string;
+  serviceRoleKey: string;
+  configured: boolean;
+  serviceRoleConfigured: boolean;
+  missing: string[];
+  error?: string;
+}
+
 let cachedServerClient: SupabaseClient | null = null;
 let cachedSignature = '';
 
-export function getPublicSupabaseConfig(): {
-  url: string;
-  anonKey: string;
-  configured: boolean;
-} {
+function isValidHttpUrl(candidate: string): boolean {
+  if (!candidate) return false;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function getSupabaseEnvStatus(): SupabaseEnvStatus {
   const url = (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
-    ''
-  ).trim();
-  const anonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
     ''
   ).trim();
 
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+  const missing: string[] = [];
+  const urlValid = isValidHttpUrl(url);
+
+  if (!url) {
+    missing.push('SUPABASE_URL');
+  } else if (!urlValid) {
+    missing.push('SUPABASE_URL (invalid URL format)');
+  }
+
+  if (!anonKey) {
+    missing.push('SUPABASE_ANON_KEY');
+  }
+
+  if (!serviceRoleKey) {
+    missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  }
+
+  const configured = Boolean(urlValid && anonKey);
+  let error: string | undefined;
+
+  if (!configured) {
+    error = `Supabase Auth server environment variables are missing or invalid: ${missing.join(', ')}.`;
+  } else if (!serviceRoleKey) {
+    error =
+      'SUPABASE_SERVICE_ROLE_KEY is not set on the server. Add it in your environment variables for full server-side verification.';
+  }
+
   return {
-    url,
+    url: urlValid ? url : '',
     anonKey,
-    configured: Boolean(url && anonKey),
+    serviceRoleKey,
+    configured,
+    serviceRoleConfigured: Boolean(serviceRoleKey),
+    missing,
+    error,
+  };
+}
+
+export function getPublicSupabaseConfig(): {
+  configured: boolean;
+  url: string;
+  anonKey: string;
+  serviceRoleConfigured: boolean;
+  missing: string[];
+  error?: string;
+} {
+  const status = getSupabaseEnvStatus();
+  // Never expose serviceRoleKey to the client
+  return {
+    configured: status.configured,
+    url: status.url,
+    anonKey: status.anonKey,
+    serviceRoleConfigured: status.serviceRoleConfigured,
+    missing: status.missing,
+    ...(status.configured ? {} : { error: status.error }),
   };
 }
 
 function getSupabaseServerClient(): SupabaseClient {
-  const url = (
-    process.env.SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    ''
-  ).trim();
-  const key = (
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    ''
-  ).trim();
+  const status = getSupabaseEnvStatus();
+  const key = status.serviceRoleKey || status.anonKey;
 
-  if (!url || !key) {
+  if (!status.url || !key) {
     throw new Error(
-      'Supabase Auth is not configured on the server. Add SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.'
+      status.error ||
+        'Supabase Auth is not configured on the server. Set SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY.'
     );
   }
 
-  const signature = `${url}::${key}`;
+  const signature = `${status.url}::${key}`;
   if (!cachedServerClient || cachedSignature !== signature) {
-    cachedServerClient = createClient(url, key, {
+    cachedServerClient = createClient(status.url, key, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,

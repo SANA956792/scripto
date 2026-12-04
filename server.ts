@@ -539,8 +539,45 @@ async function createAppServer() {
 
   // Public Supabase Auth configuration (anon key only; never exposes service role key)
   app.get('/api/auth/config', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(getPublicSupabaseConfig());
+    try {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      const config = getPublicSupabaseConfig();
+
+      if (!config.configured) {
+        console.error(
+          '[auth/config] Missing or invalid Supabase environment variables:',
+          config.missing.join(', ')
+        );
+        res.status(500).json({
+          configured: false,
+          error:
+            config.error ||
+            'Supabase Auth environment variables are not configured on the server.',
+          missing: config.missing,
+        });
+        return;
+      }
+
+      if (!config.serviceRoleConfigured) {
+        console.warn(
+          '[auth/config] SUPABASE_SERVICE_ROLE_KEY is not set; server verification is falling back to SUPABASE_ANON_KEY.'
+        );
+      }
+
+      res.status(200).json({
+        configured: true,
+        url: config.url,
+        anonKey: config.anonKey,
+        serviceRoleConfigured: config.serviceRoleConfigured,
+      });
+    } catch (error) {
+      console.error('[auth/config] Unexpected error reading Supabase config:', error);
+      res.status(500).json({
+        configured: false,
+        error: 'Failed to read Supabase Auth configuration from server environment.',
+      });
+    }
   });
 
   // Public Studio Branding endpoints (used across Login page, Header, Dashboard, Favicon, Manifest)

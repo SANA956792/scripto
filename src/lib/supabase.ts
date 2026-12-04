@@ -8,6 +8,16 @@ let initPromise: Promise<{
   configError?: string;
 }> | null = null;
 
+function isValidHttpUrl(candidate: string): boolean {
+  if (!candidate) return false;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function readEnvConfig(): { url: string; anonKey: string } {
   const url = (import.meta.env.VITE_SUPABASE_URL || '').trim();
   const anonKey = (
@@ -35,12 +45,12 @@ export function getSupabaseClient(): SupabaseClient | null {
     return cachedClient;
   }
   const envCfg = readEnvConfig();
-  if (envCfg.url && envCfg.anonKey) {
+  if (isValidHttpUrl(envCfg.url) && envCfg.anonKey) {
     cachedConfig = envCfg;
     cachedClient = buildSupabaseClient(envCfg.url, envCfg.anonKey);
     return cachedClient;
   }
-  if (cachedConfig?.url && cachedConfig?.anonKey) {
+  if (cachedConfig && isValidHttpUrl(cachedConfig.url) && cachedConfig.anonKey) {
     cachedClient = buildSupabaseClient(cachedConfig.url, cachedConfig.anonKey);
     return cachedClient;
   }
@@ -49,6 +59,14 @@ export function getSupabaseClient(): SupabaseClient | null {
 
 export function isSupabaseConfigured(): boolean {
   return getSupabaseClient() !== null;
+}
+
+interface ConfigApiResponse {
+  configured?: boolean;
+  url?: string;
+  anonKey?: string;
+  error?: string;
+  missing?: string[];
 }
 
 export async function initSupabaseClient(): Promise<{
@@ -67,29 +85,84 @@ export async function initSupabaseClient(): Promise<{
 
   initPromise = (async () => {
     try {
-      const res = await fetch('/api/auth/config', { cache: 'no-store' });
+      const res = await fetch('/api/auth/config', {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+        },
+      });
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const rawText = await res.text();
+      const trimmed = rawText.trim();
+
+      const looksLikeHtml =
+        contentType.includes('text/html') ||
+        trimmed.startsWith('<!doctype') ||
+        trimmed.startsWith('<html') ||
+        trimmed.startsWith('<');
+
+      if (looksLikeHtml) {
+        return {
+          client: null,
+          configured: false,
+          configError: `Configuration endpoint (/api/auth/config) returned an HTML page instead of JSON (HTTP ${res.status}). Verify the /api/auth/config route is deployed and not rewritten to index.html.`,
+        };
+      }
+
+      let data: ConfigApiResponse = {};
+      if (trimmed) {
+        try {
+          data = JSON.parse(trimmed) as ConfigApiResponse;
+        } catch {
+          return {
+            client: null,
+            configured: false,
+            configError: `Configuration endpoint (/api/auth/config) returned invalid JSON (HTTP ${res.status}).`,
+          };
+        }
+      }
+
       if (!res.ok) {
+        if (res.status === 404) {
+          return {
+            client: null,
+            configured: false,
+            configError:
+              data.error ||
+              'Supabase Auth configuration endpoint (/api/auth/config) returned 404 Not Found. Verify the backend route or Vercel API function is deployed.',
+          };
+        }
+        if (res.status === 401 || res.status === 403) {
+          return {
+            client: null,
+            configured: false,
+            configError:
+              data.error ||
+              `Access denied (HTTP ${res.status}) when reading /api/auth/config. Ensure /api/auth/config is publicly accessible without authentication protection.`,
+          };
+        }
         return {
           client: null,
           configured: false,
           configError:
-            'Unable to load Supabase Auth configuration from the Scripto server.',
+            data.error ||
+            `Server error (HTTP ${res.status}) while loading Supabase Auth configuration.`,
         };
       }
-      const data = (await res.json()) as {
-        configured?: boolean;
-        url?: string;
-        anonKey?: string;
-      };
+
       const url = typeof data.url === 'string' ? data.url.trim() : '';
       const anonKey =
         typeof data.anonKey === 'string' ? data.anonKey.trim() : '';
-      if (!url || !anonKey) {
+
+      if (!isValidHttpUrl(url) || !anonKey) {
         return {
           client: null,
           configured: false,
           configError:
-            'Supabase Auth is not configured yet. Please add SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+            data.error ||
+            'Supabase Auth is not configured on the server. Set SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in your environment variables.',
         };
       }
 
@@ -103,7 +176,7 @@ export async function initSupabaseClient(): Promise<{
         client: null,
         configured: false,
         configError:
-          'Unable to load Supabase Auth configuration. Please check your connection and try again.',
+          'Unable to reach /api/auth/config on the Scripto server. Check your network connection and server deployment.',
       };
     } finally {
       initPromise = null;
