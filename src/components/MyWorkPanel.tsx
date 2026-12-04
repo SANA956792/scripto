@@ -16,9 +16,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
 import { usePushNotifications } from '../hooks/usePushNotifications';
-import { parseJsonResponse } from '../utils/httpResponse';
+import {
+  createWorkTaskLocal,
+  deleteWorkTaskLocal,
+  listWork,
+  updateWorkTaskLocal,
+} from '../lib/scriptoDb';
 import {
   REMINDER_OFFSET_OPTIONS,
   WorkReminderItem,
@@ -107,7 +111,6 @@ interface MyWorkPanelProps {
 export const MyWorkPanel: React.FC<MyWorkPanelProps> = ({
   embedded = false,
 }) => {
-  const { apiFetch } = useAuth();
   const {
     supported: pushSupported,
     permission: pushPermission,
@@ -154,11 +157,7 @@ export const MyWorkPanel: React.FC<MyWorkPanelProps> = ({
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch('/api/work');
-      const data = await parseJsonResponse<{
-        tasks?: WorkTaskItem[];
-        notifications?: WorkReminderItem[];
-      }>(res, 'Unable to load My Work tasks.');
+      const data = await listWork();
       setTasks(Array.isArray(data.tasks) ? data.tasks : []);
       setNotifications(
         Array.isArray(data.notifications) ? data.notifications : []
@@ -171,7 +170,7 @@ export const MyWorkPanel: React.FC<MyWorkPanelProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [apiFetch]);
+  }, []);
 
   useEffect(() => {
     loadWork();
@@ -250,20 +249,23 @@ export const MyWorkPanel: React.FC<MyWorkPanelProps> = ({
 
     setIsSaving(true);
     try {
-      const endpoint = editingTask ? `/api/work/${editingTask.id}` : '/api/work';
-      const method = editingTask ? 'PATCH' : 'POST';
-      const res = await apiFetch(endpoint, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      if (editingTask) {
+        await updateWorkTaskLocal(editingTask.id, {
           title: cleanTitle,
           description: descriptionDraft.trim(),
           dueDate: dueDateDraft,
           dueTime: dueTimeDraft,
           reminderOffsets: selectedOffsets,
-        }),
-      });
-      await parseJsonResponse(res, 'Unable to save work task.');
+        });
+      } else {
+        await createWorkTaskLocal({
+          title: cleanTitle,
+          description: descriptionDraft.trim(),
+          dueDate: dueDateDraft,
+          dueTime: dueTimeDraft,
+          reminderOffsets: selectedOffsets,
+        });
+      }
 
       setModalOpen(false);
       setNoticeMsg(
@@ -289,12 +291,7 @@ export const MyWorkPanel: React.FC<MyWorkPanelProps> = ({
     setErrorMsg(null);
     const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
     try {
-      const res = await apiFetch(`/api/work/${task.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      await parseJsonResponse(res, 'Unable to update work status.');
+      await updateWorkTaskLocal(task.id, { status: nextStatus });
       await loadWork();
     } catch (err: unknown) {
       setErrorMsg(
@@ -309,10 +306,7 @@ export const MyWorkPanel: React.FC<MyWorkPanelProps> = ({
     setBusyTaskId(taskId);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/work/${taskId}`, {
-        method: 'DELETE',
-      });
-      await parseJsonResponse(res, 'Unable to delete work task.');
+      await deleteWorkTaskLocal(taskId);
       setConfirmDeleteId(null);
       await loadWork();
     } catch (err: unknown) {

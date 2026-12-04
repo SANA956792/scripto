@@ -1,16 +1,8 @@
 import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { db } from '../db/index.ts';
-import {
-  corrections,
-  projects,
-  TranscriptSegment,
-  transcripts,
-} from '../db/schema.ts';
-import { getOrCreateProfile } from '../db/users.ts';
-import { verifySupabaseAccessToken } from '../lib/supabase-admin.ts';
+import type { TranscriptSegment } from '../db/schema.ts';
 import {
   appendLiveParagraphChunk,
   organizeIntoCleanParagraphs,
@@ -66,23 +58,16 @@ function appendSpokenText(existing: string, incoming: string): string {
   return `${existing} ${cleanIncoming}`;
 }
 
-function sanitizeUuid(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-    trimmed
-  )
-    ? trimmed
-    : null;
-}
-
-interface ClientAuthPayload {
-  type: 'auth';
-  token: string;
-  projectId?: string;
-  title?: string;
+interface ClientStartPayload {
+  type: 'start';
   languageMode?: string;
   platformFormat?: string;
+  originalText?: string;
+  finalText?: string;
+  formattedText?: string;
+  scriptFormatType?: ScriptFormatType;
+  segments?: TranscriptSegment[];
+  existingCorrectionKeys?: string[];
 }
 
 export function attachLiveDictationWebSocket(server: http.Server) {
@@ -106,19 +91,15 @@ export function attachLiveDictationWebSocket(server: http.Server) {
   });
 
   wss.on('connection', (clientWs: WebSocket) => {
-    let isAuthenticated = false;
-    let isAuthenticating = false;
+    let isStarted = false;
+    let isStarting = false;
     let isClosing = false;
-    let profileId = '';
-    let activeProjectId = '';
     let activePlatformFormat = 'youtube_video';
-    let activeTranscriptId = '';
     let currentOriginalText = '';
     let currentFinalText = '';
     let currentFormattedText = '';
     let currentScriptFormatType: ScriptFormatType = 'narration';
     let currentSegments: TranscriptSegment[] = [];
-    let nextCorrectionOrderIndex = 0;
     let existingSnippetKeys = new Set<string>();
     let sentenceBuffer = '';
     let lastFinalChunkAt = 0;
@@ -129,7 +110,6 @@ export function attachLiveDictationWebSocket(server: http.Server) {
     let quotaNoticeSent = false;
     let proofreadChain = Promise.resolve();
     let formatChain = Promise.resolve();
-    let persistChain = Promise.resolve();
     let liveSession: Awaited<
       ReturnType<GoogleGenAI['live']['connect']>
     > | null = null;
@@ -140,14 +120,14 @@ export function attachLiveDictationWebSocket(server: http.Server) {
       }
     };
 
-    const authTimer = setTimeout(() => {
-      if (!isAuthenticated) {
+    const startTimer = setTimeout(() => {
+      if (!isStarted && !isStarting) {
         sendJson({
           type: 'error',
-          code: 'AUTH_REQUIRED',
-          message: 'Authentication timed out. Please try again.',
+          code: 'START_TIMEOUT',
+          message: 'Live dictation session setup timed out. Please try again.',
         });
-        clientWs.close(4001, 'Auth timeout');
+        clientWs.close(4002, 'Start timeout');
       }
     }, 15000);
 
@@ -174,7 +154,7 @@ export function attachLiveDictationWebSocket(server: http.Server) {
       if (Date.now() < aiQuotaPausedUntil) return;
 
       proofreadChain = proofreadChain.then(async () => {
-        if (!activeTranscriptId || !profileId || Date.now() < aiQuotaPausedUntil) {
+        if (isClosing || Date.now() < aiQuotaPausedUntil) {
           return;
         }
         try {
@@ -188,7 +168,6 @@ export function attachLiveDictationWebSocket(server: http.Server) {
           const uniqueNew = suggestions.filter((s) => {
             const key = `${s.originalSnippet}:::${s.suggestedSnippet}`;
             if (existingSnippetKeys.has(key)) return false;
-            // Verify snippet exists verbatim in full originalText
             if (!currentOriginalText.includes(s.originalSnippet)) return false;
             existingSnippetKeys.add(key);
             return true;
@@ -196,27 +175,20 @@ export function attachLiveDictationWebSocket(server: http.Server) {
 
           if (uniqueNew.length === 0) return;
 
-          const inserted = await db
-            .insert(corrections)
-            .values(
-              uniqueNew.map((s) => ({
-                userId: profileId,
-                projectId: activeProjectId,
-                transcriptId: activeTranscriptId,
-                orderIndex: nextCorrectionOrderIndex++,
-                category: s.category,
-                originalSnippet: s.originalSnippet,
-                suggestedSnippet: s.suggestedSnippet,
-                reason: s.reason,
-                isUncertain: s.isUncertain,
-                status: 'pending',
-              }))
-            )
-            .returning();
-
+          const nowIso = new Date().toISOString();
           sendJson({
             type: 'corrections',
-            corrections: inserted,
+            corrections: uniqueNew.map((s) => ({
+              id: crypto.randomUUID(),
+              category: s.category,
+              originalSnippet: s.originalSnippet,
+              suggestedSnippet: s.suggestedSnippet,
+              reason: s.reason,
+              isUncertain: s.isUncertain,
+              status: 'pending',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })),
           });
         } catch (err) {
           if (err instanceof GeminiQuotaError) {
@@ -243,7 +215,7 @@ export function attachLiveDictationWebSocket(server: http.Server) {
       lastFormatExecutedAt = now;
 
       formatChain = formatChain.then(async () => {
-        if (!activeTranscriptId || !profileId || Date.now() < aiQuotaPausedUntil) {
+        if (isClosing || Date.now() < aiQuotaPausedUntil) {
           return;
         }
         try {
@@ -254,7 +226,6 @@ export function attachLiveDictationWebSocket(server: http.Server) {
             mode: 'live',
           });
 
-          // Preserve any newly finalized words that arrived while AI formatting was running
           let nextFormatted = result.formattedText;
           if (
             currentFinalText.startsWith(snapshotText) &&
@@ -268,20 +239,6 @@ export function attachLiveDictationWebSocket(server: http.Server) {
 
           currentFormattedText = nextFormatted;
           currentScriptFormatType = result.detectedFormat;
-
-          await db
-            .update(transcripts)
-            .set({
-              formattedText: currentFormattedText,
-              scriptFormatType: currentScriptFormatType,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(transcripts.id, activeTranscriptId),
-                eq(transcripts.userId, profileId)
-              )
-            );
 
           sendJson({
             type: 'formatted_update',
@@ -342,36 +299,6 @@ export function attachLiveDictationWebSocket(server: http.Server) {
         segment,
       });
 
-      persistChain = persistChain.then(async () => {
-        if (!activeTranscriptId) return;
-        try {
-          await db
-            .update(transcripts)
-            .set({
-              originalText: currentOriginalText,
-              finalText: currentFinalText,
-              formattedText: currentFormattedText,
-              scriptFormatType: currentScriptFormatType,
-              detectedLanguage,
-              wordCount,
-              segmentsJson: currentSegments,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(transcripts.id, activeTranscriptId),
-                eq(transcripts.userId, profileId)
-              )
-            );
-          await db
-            .update(projects)
-            .set({ updatedAt: new Date() })
-            .where(eq(projects.id, activeProjectId));
-        } catch (err) {
-          console.error('Failed to persist live dictation chunk:', err);
-        }
-      });
-
       sentenceBuffer = appendSpokenText(sentenceBuffer, cleaned);
       const bufferWords = countWords(sentenceBuffer);
       const hasSentenceEnd = /[.?!\u0964\n]$/.test(sentenceBuffer);
@@ -389,7 +316,7 @@ export function attachLiveDictationWebSocket(server: http.Server) {
     const cleanup = () => {
       if (isClosing) return;
       isClosing = true;
-      clearTimeout(authTimer);
+      clearTimeout(startTimer);
       if (sentenceBuffer.trim()) {
         const remaining = sentenceBuffer;
         sentenceBuffer = '';
@@ -418,171 +345,66 @@ export function attachLiveDictationWebSocket(server: http.Server) {
         return;
       }
 
-      if (!isAuthenticated) {
-        if (isAuthenticating) {
+      if (!isStarted) {
+        if (isStarting) {
           if (parsed.type === 'stop') {
             cleanup();
             clientWs.close(1000, 'Dictation stopped');
           }
-          // Ignore audio/flush frames arriving while auth & Live session setup are still in flight
           return;
         }
 
-        if (
-          parsed.type !== 'auth' ||
-          typeof parsed.token !== 'string' ||
-          !parsed.token.trim()
-        ) {
+        if (parsed.type !== 'start') {
           sendJson({
             type: 'error',
-            code: 'AUTH_REQUIRED',
-            message: 'Authentication required. Please sign in to start live dictation.',
+            code: 'INVALID_START',
+            message: 'Expected a start control message to initialize live dictation.',
           });
-          clientWs.close(4001, 'Unauthorized');
+          clientWs.close(4002, 'Invalid start');
           return;
         }
 
-        isAuthenticating = true;
+        isStarting = true;
         try {
-          const authPayload = parsed as unknown as ClientAuthPayload;
-          let decoded;
-          try {
-            decoded = await verifySupabaseAccessToken(authPayload.token);
-          } catch (tokenErr) {
-            console.error('WebSocket access token verification failed:', tokenErr);
-            sendJson({
-              type: 'error',
-              code: 'AUTH_EXPIRED',
-              message:
-                'Your sign-in session expired or is invalid. Please sign in again.',
-            });
-            clientWs.close(4001, 'Invalid token');
-            return;
-          }
+          const payload = parsed as unknown as ClientStartPayload;
+          activePlatformFormat =
+            typeof payload.platformFormat === 'string' &&
+            [
+              'instagram_reels',
+              'youtube_video',
+              'youtube_shorts',
+              'facebook_video',
+              'educational_video',
+              'promotional_video',
+            ].includes(payload.platformFormat)
+              ? payload.platformFormat
+              : 'youtube_video';
 
-          const profile = await getOrCreateProfile(
-            decoded.uid,
-            decoded.email || '',
-            decoded.displayName,
-            decoded.photoUrl,
-            { emailVerified: decoded.emailVerified }
-          );
-          profileId = profile.id;
-
-          let projectId = sanitizeUuid(authPayload.projectId);
-          if (projectId) {
-            const [owned] = await db
-              .select()
-              .from(projects)
-              .where(
-                and(eq(projects.id, projectId), eq(projects.userId, profile.id))
-              )
-              .limit(1);
-            if (!owned) {
-              projectId = null;
-            } else {
-              activePlatformFormat = owned.platformFormat || 'youtube_video';
-            }
-          }
-
-          if (!projectId) {
-            const cleanTitle =
-              typeof authPayload.title === 'string' && authPayload.title.trim()
-                ? authPayload.title.trim().slice(0, 120)
-                : `Live Dictation ${new Date().toLocaleDateString('en-IN')}`;
-            const selectedPlatform =
-              typeof authPayload.platformFormat === 'string' &&
-              [
-                'instagram_reels',
-                'youtube_video',
-                'youtube_shorts',
-                'facebook_video',
-                'educational_video',
-                'promotional_video',
-              ].includes(authPayload.platformFormat)
-                ? authPayload.platformFormat
-                : 'youtube_video';
-            const [createdProj] = await db
-              .insert(projects)
-              .values({
-                userId: profile.id,
-                title: cleanTitle,
-                languageMode:
-                  typeof authPayload.languageMode === 'string' &&
-                  ['auto', 'ml', 'en', 'mixed'].includes(authPayload.languageMode)
-                    ? authPayload.languageMode
-                    : 'auto',
-                platformFormat: selectedPlatform,
-                status: 'PENDING',
-              })
-              .returning();
-            projectId = createdProj.id;
-            activePlatformFormat = createdProj.platformFormat || selectedPlatform;
-          }
-
-          activeProjectId = projectId;
-
-          const existingTranscripts = await db
-            .select()
-            .from(transcripts)
-            .where(
-              and(
-                eq(transcripts.projectId, activeProjectId),
-                eq(transcripts.userId, profile.id)
-              )
-            )
-            .orderBy(desc(transcripts.createdAt))
-            .limit(1);
-
-          let transcriptRow = existingTranscripts[0];
-          if (!transcriptRow) {
-            const [createdTranscript] = await db
-              .insert(transcripts)
-              .values({
-                userId: profile.id,
-                projectId: activeProjectId,
-                originalText: '',
-                finalText: '',
-                formattedText: '',
-                scriptFormatType: 'narration',
-                detectedLanguage: 'mixed',
-                wordCount: 0,
-                segmentsJson: [],
-              })
-              .returning();
-            transcriptRow = createdTranscript;
-          }
-
-          activeTranscriptId = transcriptRow.id;
-          currentOriginalText = transcriptRow.originalText || '';
-          currentFinalText = transcriptRow.finalText || '';
+          currentOriginalText =
+            typeof payload.originalText === 'string' ? payload.originalText : '';
+          currentFinalText =
+            typeof payload.finalText === 'string' ? payload.finalText : '';
           currentFormattedText =
-            transcriptRow.formattedText ||
-            organizeIntoCleanParagraphs(transcriptRow.finalText || '');
+            typeof payload.formattedText === 'string' && payload.formattedText.trim()
+              ? payload.formattedText
+              : organizeIntoCleanParagraphs(currentFinalText);
           currentScriptFormatType =
-            (transcriptRow.scriptFormatType as ScriptFormatType) || 'narration';
-          lastFormattedWordCount = countWords(currentFinalText);
-          currentSegments = Array.isArray(transcriptRow.segmentsJson)
-            ? transcriptRow.segmentsJson
-            : [];
-
-          const existingCorrections = await db
-            .select()
-            .from(corrections)
-            .where(eq(corrections.transcriptId, activeTranscriptId))
-            .orderBy(asc(corrections.orderIndex));
-
-          nextCorrectionOrderIndex =
-            existingCorrections.length > 0
-              ? existingCorrections[existingCorrections.length - 1].orderIndex + 1
-              : 0;
-          existingSnippetKeys = new Set(
-            existingCorrections.map(
-              (c) => `${c.originalSnippet}:::${c.suggestedSnippet}`
+            typeof payload.scriptFormatType === 'string' &&
+            ['narration', 'dialogue', 'video_script', 'educational', 'promotional'].includes(
+              payload.scriptFormatType
             )
+              ? payload.scriptFormatType
+              : 'narration';
+          lastFormattedWordCount = countWords(currentFinalText);
+          currentSegments = Array.isArray(payload.segments) ? payload.segments : [];
+          existingSnippetKeys = new Set(
+            Array.isArray(payload.existingCorrectionKeys)
+              ? payload.existingCorrectionKeys.filter(
+                  (k): k is string => typeof k === 'string'
+                )
+              : []
           );
 
-          // Connect to Gemini Live Transcription model using v1beta (with v1alpha fallback)
           const connectWithVersion = async (version: 'v1beta' | 'v1alpha') => {
             const ai = getLiveGeminiClient(version);
             let sessionEstablished = false;
@@ -591,7 +413,7 @@ export function attachLiveDictationWebSocket(server: http.Server) {
               config: {
                 responseModalities: [Modality.TEXT],
                 inputAudioTranscription: {
-                  languageCodes: [], // Auto-detect Malayalam, English, and mixed speech
+                  languageCodes: [],
                 },
               },
               callbacks: {
@@ -660,26 +482,21 @@ export function attachLiveDictationWebSocket(server: http.Server) {
             try {
               liveSession.close();
             } catch {
-              // Ignore close errors
+              // Ignore
             }
             liveSession = null;
             return;
           }
 
-          isAuthenticated = true;
-          clearTimeout(authTimer);
+          isStarted = true;
+          clearTimeout(startTimer);
           sendJson({
             type: 'ready',
-            projectId: activeProjectId,
-            transcript: {
-              ...transcriptRow,
-              formattedText: currentFormattedText,
-              scriptFormatType: currentScriptFormatType,
-            },
-            corrections: existingCorrections,
+            formattedText: currentFormattedText,
+            scriptFormatType: currentScriptFormatType,
           });
         } catch (err: unknown) {
-          console.error('WebSocket auth/connect failure:', err);
+          console.error('WebSocket live dictation connect failure:', err);
           const rawMessage =
             err instanceof Error
               ? err.message
@@ -692,12 +509,11 @@ export function attachLiveDictationWebSocket(server: http.Server) {
           });
           clientWs.close(4002, 'Connection failed');
         } finally {
-          isAuthenticating = false;
+          isStarting = false;
         }
         return;
       }
 
-      // Handle authenticated stream messages
       if (parsed.type === 'audio' && typeof parsed.audio === 'string') {
         if (liveSession) {
           try {
@@ -718,32 +534,10 @@ export function attachLiveDictationWebSocket(server: http.Server) {
         if (typeof parsed.formattedText === 'string') {
           currentFormattedText = parsed.formattedText;
         }
+        if (typeof parsed.originalText === 'string' && parsed.originalText.trim()) {
+          currentOriginalText = parsed.originalText;
+        }
         lastFormattedWordCount = countWords(currentFinalText);
-        const syncedWordCount = countWords(
-          currentFinalText || currentFormattedText
-        );
-        const syncedLang = detectScriptLanguage(
-          currentFinalText || currentFormattedText
-        );
-        persistChain = persistChain.then(async () => {
-          if (!activeTranscriptId) return;
-          await db
-            .update(transcripts)
-            .set({
-              finalText: currentFinalText,
-              formattedText: currentFormattedText,
-              wordCount: syncedWordCount,
-              detectedLanguage: syncedLang,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(transcripts.id, activeTranscriptId),
-                eq(transcripts.userId, profileId)
-              )
-            )
-            .catch(() => undefined);
-        });
       } else if (parsed.type === 'flush') {
         if (sentenceBuffer.trim()) {
           const remaining = sentenceBuffer;

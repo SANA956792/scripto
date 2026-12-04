@@ -7,8 +7,13 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
-import { RecordingItem } from '../types/studio';
+import {
+  deleteRecordingLocal,
+  getRecordingWithBlob,
+  saveTranscriptionResultForRecording,
+  updateRecordingStatus,
+} from '../lib/scriptoDb';
+import { RecordingItem, TranscriptSegment } from '../types/studio';
 import { parseJsonResponse } from '../utils/httpResponse';
 
 interface AudioRecordingItemProps {
@@ -22,7 +27,6 @@ export const AudioRecordingItem: React.FC<AudioRecordingItemProps> = ({
   hasExistingTranscript,
   onChanged,
 }) => {
-  const { apiFetch } = useAuth();
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -42,16 +46,11 @@ export const AudioRecordingItem: React.FC<AudioRecordingItemProps> = ({
     setIsLoadingAudio(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/recordings/${recording.id}/audio`);
-      if (!res.ok) {
-        const errData = await parseJsonResponse<{ error?: string }>(
-          res,
-          'Unable to load audio stream.'
-        ).catch((e) => ({ error: e instanceof Error ? e.message : 'Unable to load audio stream.' }));
-        throw new Error(errData.error || 'Unable to load audio stream.');
+      const stored = await getRecordingWithBlob(recording.id);
+      if (!stored?.blob) {
+        throw new Error('Original audio recording was not found in local browser storage.');
       }
-      const blob = await res.blob();
-      setBlobUrl(URL.createObjectURL(blob));
+      setBlobUrl(URL.createObjectURL(stored.blob));
     } catch (err: unknown) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to play recording.'
@@ -63,60 +62,57 @@ export const AudioRecordingItem: React.FC<AudioRecordingItemProps> = ({
 
   const handleTranscribe = async (
     mode: 'append' | 'replace' = 'replace',
-    overwrite = false
+    _overwrite = false
   ) => {
     setIsTranscribing(true);
     setErrorMsg(null);
     setConfirmOverwrite(false);
     try {
-      const res = await apiFetch(`/api/recordings/${recording.id}/transcribe`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mergeMode: mode,
-          confirmOverwrite: overwrite,
-          async: true,
-        }),
-      });
-      if (res.status === 409) {
-        setConfirmOverwrite(true);
-        return;
+      const stored = await getRecordingWithBlob(recording.id);
+      if (!stored?.blob) {
+        throw new Error('Audio recording not found in browser storage.');
       }
-      const startData = await parseJsonResponse<{
-        transcript?: unknown;
+
+      await updateRecordingStatus(recording.id, {
+        status: 'transcribing',
+        transcriptionStatus: 'transcribing',
+        errorMessage: '',
+      });
+
+      const formData = new FormData();
+      formData.append(
+        'audio',
+        stored.blob,
+        recording.originalFilename || `${recording.title || 'recording'}.webm`
+      );
+      formData.append('languageHint', 'auto');
+
+      const res = await fetch('/api/ai/transcribe', {
+        method: 'POST',
+        body: formData,
+      });
+      const transcription = await parseJsonResponse<{
+        originalText: string;
+        detectedLanguage: 'malayalam' | 'english' | 'mixed';
+        segments: TranscriptSegment[];
+        wordCount: number;
       }>(res, 'Transcription failed.');
 
-      if (!startData.transcript) {
-        const startedAt = Date.now();
-        while (Date.now() - startedAt < 8 * 60 * 1000) {
-          await new Promise((r) => setTimeout(r, 1200));
-          const statusRes = await apiFetch(
-            `/api/recordings/${recording.id}/status`
-          );
-          const statusData = await parseJsonResponse<{
-            recording: RecordingItem;
-          }>(statusRes, 'Unable to check transcription status.');
-          if (
-            statusData.recording.status === 'transcribed' ||
-            statusData.recording.transcriptionStatus === 'completed'
-          ) {
-            break;
-          }
-          if (
-            statusData.recording.status === 'error' ||
-            statusData.recording.transcriptionStatus === 'error'
-          ) {
-            throw new Error(
-              statusData.recording.errorMessage || 'Transcription failed.'
-            );
-          }
-        }
-      }
+      await saveTranscriptionResultForRecording({
+        recordingId: recording.id,
+        mergeMode: mode,
+        transcription,
+      });
       await onChanged();
     } catch (err: unknown) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Unable to transcribe recording.'
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Unable to transcribe recording.';
+      await updateRecordingStatus(recording.id, {
+        status: 'error',
+        transcriptionStatus: 'error',
+        errorMessage: msg,
+      }).catch(() => undefined);
+      setErrorMsg(msg);
     } finally {
       setIsTranscribing(false);
     }
@@ -126,10 +122,7 @@ export const AudioRecordingItem: React.FC<AudioRecordingItemProps> = ({
     setIsDeleting(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/recordings/${recording.id}`, {
-        method: 'DELETE',
-      });
-      await parseJsonResponse(res, 'Unable to delete recording.');
+      await deleteRecordingLocal(recording.id);
       await onChanged();
     } catch (err: unknown) {
       setErrorMsg(

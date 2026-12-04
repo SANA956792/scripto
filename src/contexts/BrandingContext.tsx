@@ -5,7 +5,6 @@ import React, {
   useEffect,
   useState,
 } from 'react';
-import { useAuth } from './AuthContext';
 import { parseJsonResponse } from '../utils/httpResponse';
 
 export interface BrandingState {
@@ -144,7 +143,6 @@ function syncDocumentBranding(state: BrandingState): void {
 export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
-  const { apiFetch } = useAuth();
   const [branding, setBranding] = useState<BrandingState>(readCachedBranding);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
@@ -211,7 +209,7 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
       try {
         const formData = new FormData();
         formData.append('logo', file);
-        const res = await apiFetch('/api/branding/logo', {
+        const res = await fetch('/api/branding/logo', {
           method: 'POST',
           body: formData,
         });
@@ -225,13 +223,13 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
         setIsUploading(false);
       }
     },
-    [apiFetch, applyBrandingState]
+    [applyBrandingState]
   );
 
   const resetLogo = useCallback(async (): Promise<BrandingState> => {
     setIsUploading(true);
     try {
-      const res = await apiFetch('/api/branding/logo', {
+      const res = await fetch('/api/branding/logo', {
         method: 'DELETE',
       });
       const restored = await parseJsonResponse<BrandingState>(
@@ -243,7 +241,7 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
     } finally {
       setIsUploading(false);
     }
-  }, [apiFetch, applyBrandingState]);
+  }, [applyBrandingState]);
 
   return (
     <BrandingContext.Provider

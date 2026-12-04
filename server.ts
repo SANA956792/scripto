@@ -11,7 +11,7 @@ import {
   jsonErrorHandler,
 } from './src/api/app.ts';
 import { attachLiveDictationWebSocket } from './src/services/liveDictationWs.ts';
-import { startNotificationScheduler } from './src/services/pushNotificationService.ts';
+import { ensureVapidKeys } from './src/services/pushNotificationService.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -52,7 +52,9 @@ async function createAppServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Scripto server listening on http://0.0.0.0:${PORT}`);
-    startNotificationScheduler();
+    ensureVapidKeys().catch((err) => {
+      console.error('Failed to initialize VAPID keys on boot:', err);
+    });
   });
 }
 

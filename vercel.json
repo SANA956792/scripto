@@ -6,10 +6,6 @@
   },
   "rewrites": [
     {
-      "source": "/api/auth/config",
-      "destination": "/api/auth/config"
-    },
-    {
       "source": "/api/(.*)",
       "destination": "/api/index"
     },

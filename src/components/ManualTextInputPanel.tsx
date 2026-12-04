@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -13,14 +13,17 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  getProjectWorkspace,
+  saveManualScript,
+} from '../lib/scriptoDb';
 import {
   LANGUAGE_OPTIONS,
   LanguageMode,
   PLATFORM_OPTIONS,
   PlatformFormat,
   ProjectSummary,
-  ProjectWorkspaceData,
+  ScriptFormatType,
 } from '../types/studio';
 import { parseJsonResponse } from '../utils/httpResponse';
 import {
@@ -63,8 +66,6 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
   onRefresh,
   onNavigateScenes,
 }) => {
-  const { apiFetch, user } = useAuth();
-
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
     null
   );
@@ -128,7 +129,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
         projIdOverride !== undefined
           ? projIdOverride
           : selectedProjectIdRef.current;
-      const key = buildScriptDraftKey('manual', user?.uid, targetProj);
+      const key = buildScriptDraftKey('manual', 'local', targetProj);
       writeLocalScriptDraft(key, {
         projectId: targetProj,
         transcriptId: null,
@@ -141,13 +142,13 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
         updatedAt: Date.now(),
       });
     },
-    [user?.uid]
+    []
   );
 
   // Restore local unsaved draft for a new manual script session on mount
   useEffect(() => {
     if (selectedProjectIdRef.current) return;
-    const key = buildScriptDraftKey('manual', user?.uid, null);
+    const key = buildScriptDraftKey('manual', 'local', null);
     const localDraft = readLocalScriptDraft(key);
     const recoveredBody = (
       localDraft?.formattedText ||
@@ -174,10 +175,10 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
       editRevisionRef.current += 1;
       setIsEditing(true);
       setDraftRecoveredMsg(
-        'Recovered unsaved script draft from your previous session and syncing to database...'
+        'Recovered unsaved script draft from your previous session and syncing to local studio...'
       );
     }
-  }, [user?.uid]);
+  }, []);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -194,11 +195,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
 
     (async () => {
       try {
-        const res = await apiFetch(`/api/projects/${selectedProjectId}`);
-        const data = await parseJsonResponse<ProjectWorkspaceData>(
-          res,
-          'Unable to load selected script.'
-        );
+        const data = await getProjectWorkspace(selectedProjectId);
         if (cancelled) return;
 
         const dbTitle = data.project.title || '';
@@ -214,7 +211,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
 
         const draftKey = buildScriptDraftKey(
           'manual',
-          user?.uid,
+          'local',
           selectedProjectId
         );
         const localDraft = readLocalScriptDraft(draftKey);
@@ -274,7 +271,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiFetch, selectedProjectId, user?.uid]);
+  }, [selectedProjectId]);
 
   const executeSerializedSave = useCallback(
     async (options: {
@@ -282,7 +279,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
       isAutoSave?: boolean;
       keepalive?: boolean;
     }): Promise<string | null> => {
-      // Wait for any in-flight save (prevents duplicate POST /api/manual-script races)
+      // Wait for any in-flight save (prevents duplicate creation races)
       if (inFlightSaveRef.current) {
         await inFlightSaveRef.current.catch(() => null);
       }
@@ -310,28 +307,19 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
         }
 
         try {
-          const res = await apiFetch('/api/manual-script', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            keepalive: Boolean(options.keepalive),
-            body: JSON.stringify({
-              projectId: snapshotProjId || undefined,
-              title: snapshotTitle.trim() || undefined,
-              languageMode: snapshotLang,
-              platformFormat: snapshotPlatform,
-              text: snapshotText,
-              formattedText: snapshotText,
-            }),
+          const data = await saveManualScript({
+            projectId: snapshotProjId || undefined,
+            title: snapshotTitle.trim() || undefined,
+            languageMode: snapshotLang,
+            platformFormat: snapshotPlatform,
+            text: snapshotText,
+            formattedText: snapshotText,
           });
-          const data = await parseJsonResponse<{
-            projectId: string;
-            transcript?: { formattedText?: string; finalText?: string };
-          }>(res, 'Unable to save manual script.');
 
           const savedProjId = data.projectId;
           if (savedProjId && savedProjId !== selectedProjectIdRef.current) {
             removeLocalScriptDraft(
-              buildScriptDraftKey('manual', user?.uid, null)
+              buildScriptDraftKey('manual', 'local', null)
             );
             skipNextFetchForProjectIdRef.current = savedProjId;
             selectedProjectIdRef.current = savedProjId;
@@ -343,7 +331,6 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
           }
           retryAttemptRef.current = 0;
 
-          // Only apply server-normalized text if user hasn't typed newer characters while saving
           if (
             options.exitEditMode &&
             data.transcript &&
@@ -360,7 +347,6 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
           persistLocalDraft(hasMoreEdits, savedProjId);
 
           if (hasMoreEdits) {
-            // Immediately sync characters typed while request was in flight
             setSaveStatus('saving');
             window.setTimeout(() => {
               executeSerializedSave({ isAutoSave: true });
@@ -397,7 +383,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
       inFlightSaveRef.current = promise;
       return promise;
     },
-    [apiFetch, onRefresh, persistLocalDraft, user?.uid]
+    [onRefresh, persistLocalDraft]
   );
 
   const flushPendingSaveSync = useCallback(
@@ -411,13 +397,12 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
 
       if (
         useKeepalive &&
-        user &&
         (selectedProjectIdRef.current || scriptTextRef.current.trim())
       ) {
         void executeSerializedSave({ isAutoSave: true, keepalive: true });
       }
     },
-    [executeSerializedSave, persistLocalDraft, user]
+    [executeSerializedSave, persistLocalDraft]
   );
 
   const handleSelectProject = async (nextId: string | null) => {
@@ -516,7 +501,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
     } else {
       editRevisionRef.current = 0;
       savedRevisionRef.current = 0;
-      removeLocalScriptDraft(buildScriptDraftKey('manual', user?.uid, null));
+      removeLocalScriptDraft(buildScriptDraftKey('manual', 'local', null));
       setSaveStatus('idle');
     }
     window.requestAnimationFrame(() => {
@@ -616,29 +601,38 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
 
     setIsFormatting(true);
     try {
-      const res = await apiFetch(`/api/projects/${targetProjId}/format`, {
+      const res = await fetch('/api/ai/format', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: scriptTextRef.current,
-          title: titleDraftRef.current.trim() || undefined,
+          languageMode: languageModeRef.current,
+          platformFormat: platformFormatRef.current,
+          mode: 'full',
         }),
       });
       const data = await parseJsonResponse<{
-        transcript?: { formattedText?: string; finalText?: string };
-        detectedFormat?: string;
+        formattedText?: string;
+        detectedFormat?: ScriptFormatType;
       }>(res, 'Formatting failed.');
 
-      if (data.transcript) {
-        const nextFormatted =
-          data.transcript.formattedText || data.transcript.finalText || '';
-        scriptTextRef.current = nextFormatted;
-        setScriptText(nextFormatted);
-        editRevisionRef.current += 1;
-        savedRevisionRef.current = editRevisionRef.current;
-        persistLocalDraft(false, targetProjId);
-        setSaveStatus('saved');
-      }
+      const nextFormatted = data.formattedText || scriptTextRef.current;
+      await saveManualScript({
+        projectId: targetProjId,
+        title: titleDraftRef.current.trim() || undefined,
+        languageMode: languageModeRef.current,
+        platformFormat: platformFormatRef.current,
+        text: scriptTextRef.current,
+        formattedText: nextFormatted,
+        scriptFormatType: data.detectedFormat || 'narration',
+      });
+
+      scriptTextRef.current = nextFormatted;
+      setScriptText(nextFormatted);
+      editRevisionRef.current += 1;
+      savedRevisionRef.current = editRevisionRef.current;
+      persistLocalDraft(false, targetProjId);
+      setSaveStatus('saved');
       setIsEditing(false);
       setFormatSuccessMsg(
         `Script formatted professionally${

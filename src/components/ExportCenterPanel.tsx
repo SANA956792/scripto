@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Download, FileText, Loader2 } from 'lucide-react';
 import html2canvas from 'html2canvas-pro';
 import { jsPDF } from 'jspdf';
-import { useAuth } from '../contexts/AuthContext';
+import { recordExportLocal } from '../lib/scriptoDb';
 import {
   ExportItem,
   PLATFORM_OPTIONS,
@@ -72,7 +72,6 @@ export const ExportCenterPanel: React.FC<ExportCenterPanelProps> = ({
   onSelectProject,
   onRefresh,
 }) => {
-  const { apiFetch } = useAuth();
   const [format, setFormat] = useState<ExportFormat>('docx');
   const [scope, setScope] = useState<ExportScope>('complete');
   const [isExporting, setIsExporting] = useState(false);
@@ -141,10 +140,22 @@ export const ExportCenterPanel: React.FC<ExportCenterPanelProps> = ({
     setErrorMsg(null);
 
     try {
-      const res = await apiFetch(`/api/projects/${activeProject.id}/export`, {
+      const res = await fetch('/api/export/document', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ format, scope }),
+        body: JSON.stringify({
+          format,
+          scope,
+          projectTitle: activeProject.title,
+          platformFormat: activeProject.platformFormat,
+          detectedLanguage:
+            transcript?.detectedLanguage || activeProject.languageMode,
+          originalText: transcript?.originalText || '',
+          finalText: transcript?.finalText || '',
+          formattedText: transcript?.formattedText || '',
+          scriptFormatType: transcript?.scriptFormatType || 'narration',
+          scenes,
+        }),
       });
 
       if (!res.ok) {
@@ -152,19 +163,31 @@ export const ExportCenterPanel: React.FC<ExportCenterPanelProps> = ({
         throw new Error(errData.error || 'Export failed.');
       }
 
+      let exportedFilename = `${activeProject.title}_${scope}.${format}`;
+
       if (format === 'pdf') {
         const data = await res.json();
-        await renderUnicodePdf(data.filename || `${activeProject.title}.pdf`);
+        exportedFilename = data.filename || `${activeProject.title}.pdf`;
+        await renderUnicodePdf(exportedFilename);
       } else {
         const blob = await res.blob();
+        const headerFilename = res.headers.get('X-Export-Filename');
         const disposition = res.headers.get('Content-Disposition') || '';
         const match = disposition.match(/filename\*=UTF-8''([^;]+)/);
-        const filename = match
-          ? decodeURIComponent(match[1])
-          : `${activeProject.title}_${scope}.${format}`;
-        triggerBlobDownload(blob, filename);
+        exportedFilename = headerFilename
+          ? decodeURIComponent(headerFilename)
+          : match
+            ? decodeURIComponent(match[1])
+            : `${activeProject.title}_${scope}.${format}`;
+        triggerBlobDownload(blob, exportedFilename);
       }
 
+      await recordExportLocal({
+        projectId: activeProject.id,
+        format,
+        exportScope: scope,
+        filename: exportedFilename,
+      });
       await onRefresh();
     } catch (err: unknown) {
       setErrorMsg(

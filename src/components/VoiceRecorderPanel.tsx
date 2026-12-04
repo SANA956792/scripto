@@ -13,17 +13,19 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  saveRecordingLocal,
+  saveTranscriptionResultForRecording,
+  updateRecordingStatus,
+} from '../lib/scriptoDb';
 import {
   LANGUAGE_OPTIONS,
   LanguageMode,
   PLATFORM_OPTIONS,
   PlatformFormat,
   ProjectSummary,
-  RecordingItem,
-  TranscriptItem,
+  TranscriptSegment,
 } from '../types/studio';
-import { parseJsonResponse } from '../utils/httpResponse';
 
 interface VoiceRecorderPanelProps {
   mode: 'record' | 'upload';
@@ -67,7 +69,6 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
   initialProjectId,
   onSuccessNavigate,
 }) => {
-  const { apiFetch, user, getAccessToken } = useAuth();
 
   // Target project & settings
   const [targetMode, setTargetMode] = useState<'new' | 'existing'>(
@@ -386,93 +387,105 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
     });
   };
 
-  const uploadFormDataWithProgress = async (
-    formData: FormData,
-    forceRefreshToken = false
-  ): Promise<{ recording: RecordingItem; projectId: string }> => {
-    if (!user) {
-      throw new Error('Authentication required. Please sign in to upload audio.');
-    }
+  const uploadForTranscriptionWithProgress = async (
+    formData: FormData
+  ): Promise<{
+    originalText: string;
+    detectedLanguage: 'malayalam' | 'english' | 'mixed';
+    segments: TranscriptSegment[];
+    wordCount: number;
+  }> => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error(
-        'You are offline. Connect to the internet to upload your audio.'
+        'You are offline. Connect to the internet to transcribe your audio.'
       );
     }
 
-    const token = await getAccessToken(forceRefreshToken);
+    const result = await new Promise<{
+      status: number;
+      responseText: string;
+    }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/ai/transcribe', true);
+      xhr.timeout = 8 * 60 * 1000;
 
-    const runXhr = (bearerToken: string) =>
-      new Promise<{ status: number; responseText: string; contentType: string }>(
-        (resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open('POST', '/api/recordings', true);
-          xhr.setRequestHeader('Authorization', `Bearer ${bearerToken}`);
-          xhr.timeout = 5 * 60 * 1000;
-
-          xhr.upload.onprogress = (ev) => {
-            if (ev.lengthComputable && ev.total > 0) {
-              const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-              setUploadProgress(pct);
-            }
-          };
-
-          xhr.onload = () => {
-            resolve({
-              status: xhr.status,
-              responseText: xhr.responseText || '',
-              contentType: (xhr.getResponseHeader('content-type') || '').toLowerCase(),
-            });
-          };
-
-          xhr.onerror = () => {
-            reject(
-              new Error(
-                'Network error while uploading audio. Please check your connection and try again.'
-              )
-            );
-          };
-
-          xhr.ontimeout = () => {
-            reject(
-              new Error(
-                'Audio upload timed out. Please check your internet speed and try again.'
-              )
-            );
-          };
-
-          xhr.send(formData);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          setUploadProgress(pct);
+          if (pct >= 100) {
+            setTranscriptionStage('Transcribing speech');
+          }
         }
-      );
+      };
 
-    let result = await runXhr(token);
-    if (result.status === 401 && !forceRefreshToken) {
-      const freshToken = await getAccessToken(true);
-      result = await runXhr(freshToken);
-    }
+      xhr.onload = () => {
+        resolve({
+          status: xhr.status,
+          responseText: xhr.responseText || '',
+        });
+      };
+
+      xhr.onerror = () => {
+        reject(
+          new Error(
+            'Network error while sending audio for transcription. Please check your connection and try again.'
+          )
+        );
+      };
+
+      xhr.ontimeout = () => {
+        reject(
+          new Error(
+            'Audio transcription timed out. Please try again.'
+          )
+        );
+      };
+
+      xhr.send(formData);
+    });
 
     const trimmed = result.responseText.trim();
-    if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html') || trimmed.startsWith('<')) {
+    if (
+      trimmed.startsWith('<!doctype') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<')
+    ) {
       throw new Error(
-        `Server returned an unexpected HTML response during upload (HTTP ${result.status}). Please try again.`
+        `Server returned an unexpected HTML response during transcription (HTTP ${result.status}). Please try again.`
       );
     }
 
-    let parsed: { recording?: RecordingItem; projectId?: string; error?: string };
+    let parsed: {
+      originalText?: string;
+      detectedLanguage?: 'malayalam' | 'english' | 'mixed';
+      segments?: TranscriptSegment[];
+      wordCount?: number;
+      error?: string;
+    };
     try {
       parsed = trimmed ? JSON.parse(trimmed) : {};
     } catch {
       throw new Error(
-        `Server returned an invalid upload response (HTTP ${result.status}).`
+        `Server returned an invalid transcription response (HTTP ${result.status}).`
       );
     }
 
-    if (result.status < 200 || result.status >= 300 || !parsed.recording || !parsed.projectId) {
-      throw new Error(parsed.error || `Audio upload failed (HTTP ${result.status}).`);
+    if (
+      result.status < 200 ||
+      result.status >= 300 ||
+      typeof parsed.originalText !== 'string'
+    ) {
+      throw new Error(
+        parsed.error || `Audio transcription failed (HTTP ${result.status}).`
+      );
     }
 
     return {
-      recording: parsed.recording,
-      projectId: parsed.projectId,
+      originalText: parsed.originalText,
+      detectedLanguage: parsed.detectedLanguage || 'mixed',
+      segments: Array.isArray(parsed.segments) ? parsed.segments : [],
+      wordCount: typeof parsed.wordCount === 'number' ? parsed.wordCount : 0,
     };
   };
 
@@ -482,55 +495,54 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
   } | null> => {
     const fileToSend = mode === 'upload' ? selectedFile : audioBlob;
     if (!fileToSend) {
-      setErrorMsg('Record or select an audio file before uploading.');
+      setErrorMsg('Record or select an audio file before saving.');
       return null;
     }
 
     setIsSaving(true);
     setErrorMsg(null);
     setUploadProgress(0);
-    setTranscriptionStage('Uploading audio');
-    setStatusMsg('Uploading original audio file to studio storage...');
+    setTranscriptionStage('Saving locally');
+    setStatusMsg('Saving original audio securely in your browser studio...');
 
     try {
-      const formData = new FormData();
       const filename =
         mode === 'upload' && selectedFile
           ? selectedFile.name
           : `voice_recording_${Date.now()}.webm`;
 
-      formData.append('audio', fileToSend, filename);
-      formData.append('sourceType', mode === 'record' ? 'microphone' : 'upload');
-      formData.append(
-        'durationSeconds',
-        String(detectedDuration || elapsedSeconds || 0)
-      );
-      formData.append(
-        'title',
+      const cleanTitle =
         title.trim() ||
-          (mode === 'record'
-            ? `Voice Recording ${new Date().toLocaleTimeString('en-IN')}`
-            : filename.replace(/\.[^.]+$/, ''))
-      );
-      formData.append('languageMode', languageMode);
-      formData.append('platformFormat', platformFormat);
+        (mode === 'record'
+          ? `Voice Recording ${new Date().toLocaleTimeString('en-IN')}`
+          : filename.replace(/\.[^.]+$/, ''));
 
-      if (targetMode === 'existing' && selectedProjectId) {
-        formData.append('projectId', selectedProjectId);
-      }
+      const saved = await saveRecordingLocal({
+        blob: fileToSend,
+        title: cleanTitle,
+        sourceType: mode === 'record' ? 'microphone' : 'upload',
+        mimeType: fileToSend.type || 'audio/webm',
+        durationSeconds: detectedDuration || elapsedSeconds || 0,
+        originalFilename: filename,
+        languageMode,
+        platformFormat,
+        projectId:
+          targetMode === 'existing' && selectedProjectId
+            ? selectedProjectId
+            : null,
+      });
 
-      const data = await uploadFormDataWithProgress(formData);
       setUploadProgress(100);
-      setSavedRecordingId(data.recording.id);
-      setSavedProjectId(data.projectId);
-      setStatusMsg('Original audio uploaded and preserved.');
+      setSavedRecordingId(saved.recording.id);
+      setSavedProjectId(saved.projectId);
+      setStatusMsg('Original audio saved and preserved privately in your browser.');
       return {
-        recordingId: data.recording.id,
-        projectId: data.projectId,
+        recordingId: saved.recording.id,
+        projectId: saved.projectId,
       };
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Unable to upload audio file.'
+        err instanceof Error ? err.message : 'Unable to save audio file.'
       );
       setStatusMsg(null);
       setUploadProgress(null);
@@ -543,6 +555,12 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
 
   const handleSaveAndTranscribe = async () => {
     setErrorMsg(null);
+    const fileToSend = mode === 'upload' ? selectedFile : audioBlob;
+    if (!fileToSend) {
+      setErrorMsg('Record or select an audio file before transcribing.');
+      return;
+    }
+
     let recId = savedRecordingId;
     let projId = savedProjectId;
 
@@ -554,84 +572,55 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
     }
 
     setIsTranscribing(true);
-    setTranscriptionStage('Transcribing speech');
+    setUploadProgress(0);
+    setTranscriptionStage('Uploading audio for transcription');
     setStatusMsg(
       'Transcribing entire Malayalam & English audio verbatim... Please wait.'
     );
 
     try {
-      const mergeMode = targetMode === 'existing' ? 'append' : 'replace';
-      const startRes = await apiFetch(`/api/recordings/${recId}/transcribe`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          languageHint: languageMode,
-          mergeMode,
-          confirmOverwrite: mergeMode === 'replace',
-          async: true,
-        }),
+      await updateRecordingStatus(recId, {
+        status: 'transcribing',
+        transcriptionStatus: 'transcribing',
+        errorMessage: '',
       });
 
-      const startData = await parseJsonResponse<{
-        status?: string;
-        transcript?: TranscriptItem;
-        error?: string;
-      }>(startRes, 'Failed to start audio transcription.');
+      const filename =
+        mode === 'upload' && selectedFile
+          ? selectedFile.name
+          : `voice_recording_${Date.now()}.webm`;
+      const formData = new FormData();
+      formData.append('audio', fileToSend, filename);
+      formData.append('languageHint', languageMode);
 
-      let finalTranscript: TranscriptItem | null = startData.transcript || null;
+      const transcription = await uploadForTranscriptionWithProgress(formData);
+      const mergeMode = targetMode === 'existing' ? 'append' : 'replace';
 
-      if (!finalTranscript) {
-        const startedAt = Date.now();
-        const maxWaitMs = 8 * 60 * 1000;
-        while (Date.now() - startedAt < maxWaitMs) {
-          await new Promise((r) => setTimeout(r, 1200));
-          const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-          setTranscriptionStage(`Transcribing full audio (${elapsedSec}s)`);
-
-          const statusRes = await apiFetch(`/api/recordings/${recId}/status`);
-          const statusData = await parseJsonResponse<{
-            recording: RecordingItem;
-            transcript: TranscriptItem | null;
-            projectId: string;
-          }>(statusRes, 'Unable to check transcription progress.');
-
-          const rec = statusData.recording;
-          if (
-            rec.status === 'transcribed' ||
-            rec.transcriptionStatus === 'completed'
-          ) {
-            finalTranscript = statusData.transcript;
-            projId = statusData.projectId || projId;
-            break;
-          }
-          if (rec.status === 'error' || rec.transcriptionStatus === 'error') {
-            throw new Error(
-              rec.errorMessage || 'Audio transcription failed. Please retry.'
-            );
-          }
-        }
-
-        if (!finalTranscript) {
-          throw new Error(
-            'Transcription is taking longer than expected. Check My Scripts in a moment to view the completed transcript.'
-          );
-        }
-      }
+      const persisted = await saveTranscriptionResultForRecording({
+        recordingId: recId,
+        mergeMode,
+        transcription,
+      });
 
       setTranscriptionStage('Completed');
       setStatusMsg(
         'Transcription complete! Inserting full text into your Script Editor...'
       );
-      onSuccessNavigate(projId, {
+      onSuccessNavigate(persisted.projectId, {
         transcribed: true,
-        wordCount: finalTranscript.wordCount,
+        wordCount: persisted.transcript.wordCount,
       });
     } catch (err: unknown) {
-      setErrorMsg(
+      const msg =
         err instanceof Error
           ? err.message
-          : 'Transcription failed. Please retry.'
-      );
+          : 'Transcription failed. Please retry.';
+      await updateRecordingStatus(recId, {
+        status: 'error',
+        transcriptionStatus: 'error',
+        errorMessage: msg,
+      }).catch(() => undefined);
+      setErrorMsg(msg);
       setStatusMsg(null);
       setTranscriptionStage(null);
     } finally {
@@ -650,12 +639,12 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
               {mode === 'record'
                 ? 'Capture Malayalam, English, or mixed speech directly from your microphone.'
-                : 'Upload MP3, WAV, M4A, AAC, OGG, FLAC, or WEBM audio (up to 25 MB).'}
+                : 'Upload MP3, WAV, M4A, AAC, OGG, FLAC, or WEBM audio (up to 50 MB).'}
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
             <ShieldCheck className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <span>Audio is securely sent to our AI provider only when you transcribe.</span>
+            <span>Audio is stored privately in your browser and processed only when you transcribe.</span>
           </div>
         </div>
 

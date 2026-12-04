@@ -1,9 +1,7 @@
 import * as webpush from 'web-push';
 import { and, eq, inArray } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import { appConfig, pushSubscriptions } from '../db/schema.ts';
-import { processDueScriptReminders } from './scriptReminderService.ts';
-import { processDueWorkReminders } from './workReminderService.ts';
 
 export const KOLKATA_TZ = 'Asia/Kolkata';
 export const VALID_REMINDER_OFFSETS = [0, 5, 15, 30, 60] as const;
@@ -13,8 +11,6 @@ let cachedVapid: {
   privateKey: string;
   subject: string;
 } | null = null;
-
-let schedulerTimer: NodeJS.Timeout | null = null;
 
 export function isValidDateStr(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -89,34 +85,45 @@ export async function ensureVapidKeys(): Promise<{
     return cachedVapid;
   }
 
-  const existing = await db
-    .select()
-    .from(appConfig)
-    .where(inArray(appConfig.key, ['vapid_public_key', 'vapid_private_key']));
+  let publicKey: string | undefined;
+  let privateKey: string | undefined;
 
-  let publicKey = existing.find((r) => r.key === 'vapid_public_key')?.value;
-  let privateKey = existing.find((r) => r.key === 'vapid_private_key')?.value;
+  if (isDatabaseConfigured()) {
+    try {
+      const existing = await db
+        .select()
+        .from(appConfig)
+        .where(inArray(appConfig.key, ['vapid_public_key', 'vapid_private_key']));
 
-  if (!publicKey || !privateKey) {
-    const generated = webpush.generateVAPIDKeys();
-    await db
-      .insert(appConfig)
-      .values([
-        { key: 'vapid_public_key', value: generated.publicKey },
-        { key: 'vapid_private_key', value: generated.privateKey },
-      ])
-      .onConflictDoNothing({ target: appConfig.key });
+      publicKey = existing.find((r) => r.key === 'vapid_public_key')?.value;
+      privateKey = existing.find((r) => r.key === 'vapid_private_key')?.value;
 
-    const reloaded = await db
-      .select()
-      .from(appConfig)
-      .where(inArray(appConfig.key, ['vapid_public_key', 'vapid_private_key']));
-    publicKey = reloaded.find((r) => r.key === 'vapid_public_key')?.value;
-    privateKey = reloaded.find((r) => r.key === 'vapid_private_key')?.value;
+      if (!publicKey || !privateKey) {
+        const generated = webpush.generateVAPIDKeys();
+        await db
+          .insert(appConfig)
+          .values([
+            { key: 'vapid_public_key', value: generated.publicKey },
+            { key: 'vapid_private_key', value: generated.privateKey },
+          ])
+          .onConflictDoNothing({ target: appConfig.key });
+
+        const reloaded = await db
+          .select()
+          .from(appConfig)
+          .where(inArray(appConfig.key, ['vapid_public_key', 'vapid_private_key']));
+        publicKey = reloaded.find((r) => r.key === 'vapid_public_key')?.value;
+        privateKey = reloaded.find((r) => r.key === 'vapid_private_key')?.value;
+      }
+    } catch (err) {
+      console.warn('Database VAPID lookup failed, using in-memory VAPID keys:', err);
+    }
   }
 
   if (!publicKey || !privateKey) {
-    throw new Error('Unable to initialize Web Push VAPID keys.');
+    const generated = webpush.generateVAPIDKeys();
+    publicKey = generated.publicKey;
+    privateKey = generated.privateKey;
   }
 
   webpush.setVapidDetails(subject, publicKey, privateKey);
@@ -130,6 +137,32 @@ export interface BrowserPushSubscriptionPayload {
     p256dh: string;
     auth: string;
   };
+}
+
+export async function sendPushNotificationDirect(
+  sub: BrowserPushSubscriptionPayload,
+  payload: {
+    title: string;
+    body: string;
+    url: string;
+    tag: string;
+  }
+): Promise<void> {
+  await ensureVapidKeys();
+  await webpush.sendNotification(
+    {
+      endpoint: sub.endpoint,
+      keys: {
+        p256dh: sub.keys.p256dh,
+        auth: sub.keys.auth,
+      },
+    },
+    JSON.stringify(payload),
+    {
+      TTL: 60 * 60 * 24,
+      urgency: 'high',
+    }
+  );
 }
 
 export async function upsertPushSubscription(
@@ -246,7 +279,6 @@ export async function sendPushPayloadToUser(
         err instanceof Error ? err.message : 'Push delivery failed.';
       errors.push(errMsg);
 
-      // 404 or 410 means the browser subscription expired or was revoked
       if (statusCode === 404 || statusCode === 410) {
         await db
           .update(pushSubscriptions)
@@ -273,24 +305,4 @@ export async function sendPushPayloadToUser(
     activeSubscriptions: subs.length,
     errors,
   };
-}
-
-export function startNotificationScheduler(): void {
-  if (schedulerTimer) return;
-  // Initialize VAPID keys early and run initial independent reminder checks shortly after boot
-  ensureVapidKeys().catch((err) => {
-    console.error('Failed to initialize VAPID keys on boot:', err);
-  });
-
-  const runIndependentTicks = () => {
-    processDueScriptReminders().catch((err) => {
-      console.error('Script reminder tick failed:', err);
-    });
-    processDueWorkReminders().catch((err) => {
-      console.error('Work reminder tick failed:', err);
-    });
-  };
-
-  setTimeout(runIndependentTicks, 3000);
-  schedulerTimer = setInterval(runIndependentTicks, 15_000);
 }

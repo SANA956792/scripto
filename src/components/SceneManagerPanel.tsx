@@ -11,13 +11,24 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  addSceneLocal,
+  deleteSceneLocal,
+  getProjectWorkspace,
+  mergeScenesLocal,
+  reorderScenesLocal,
+  replaceScenesForProject,
+  splitSceneLocal,
+  updateProject,
+  updateSceneLocal,
+} from '../lib/scriptoDb';
 import {
   PLATFORM_OPTIONS,
   PlatformFormat,
   ProjectSummary,
   SceneItem,
 } from '../types/studio';
+import { parseJsonResponse } from '../utils/httpResponse';
 
 interface SceneManagerPanelProps {
   project: ProjectSummary;
@@ -32,7 +43,6 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
   scenes,
   onUpdated,
 }) => {
-  const { apiFetch } = useAuth();
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformFormat>(
     project.platformFormat
   );
@@ -50,11 +60,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
   const handlePlatformChange = async (next: PlatformFormat) => {
     setSelectedPlatform(next);
     try {
-      await apiFetch(`/api/projects/${project.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platformFormat: next }),
-      });
+      await updateProject(project.id, { platformFormat: next });
       await onUpdated();
     } catch {
       // Non-fatal
@@ -66,16 +72,34 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
     setErrorMsg(null);
     setConfirmRegenerate(false);
     try {
-      const res = await apiFetch(
-        `/api/projects/${project.id}/scenes/generate`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ platformFormat: selectedPlatform }),
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Scene separation failed.');
+      const ws = await getProjectWorkspace(project.id);
+      const text =
+        ws.transcript?.formattedText ||
+        ws.transcript?.finalText ||
+        ws.transcript?.originalText ||
+        '';
+      if (!text.trim()) {
+        throw new Error('Please write or transcribe script text before generating scenes.');
+      }
+
+      const res = await fetch('/api/ai/scenes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          platformFormat: selectedPlatform,
+        }),
+      });
+      const data = await parseJsonResponse<{
+        scenes?: Array<
+          Omit<
+            SceneItem,
+            'id' | 'userId' | 'projectId' | 'createdAt' | 'updatedAt'
+          >
+        >;
+      }>(res, 'Scene separation failed.');
+
+      await replaceScenesForProject(project.id, data.scenes || []);
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(
@@ -90,20 +114,14 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
     setBusyId('add');
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/projects/${project.id}/scenes`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: `Scene ${scenes.length + 1}`,
-          originalDialogue: '',
-          durationEstimateSeconds: 15,
-        }),
+      const scene = await addSceneLocal(project.id, {
+        title: `Scene ${scenes.length + 1}`,
+        originalDialogue: '',
+        durationEstimateSeconds: 15,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to add scene.');
       await onUpdated();
-      setEditingId(data.scene.id);
-      setEditDraft(data.scene);
+      setEditingId(scene.id);
+      setEditDraft(scene);
     } catch (err: unknown) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to add scene.'
@@ -117,13 +135,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
     setBusyId(sceneId);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/scenes/${sceneId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editDraft),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to save scene.');
+      await updateSceneLocal(sceneId, editDraft);
       setEditingId(null);
       await onUpdated();
     } catch (err: unknown) {
@@ -139,11 +151,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
     setBusyId(sceneId);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/scenes/${sceneId}`, {
-        method: 'DELETE',
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to delete scene.');
+      await deleteSceneLocal(sceneId);
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(
@@ -163,15 +171,10 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
 
     setBusyId(moved.id);
     try {
-      const res = await apiFetch(
-        `/api/projects/${project.id}/scenes/reorder`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ orderedIds: reordered.map((s) => s.id) }),
-        }
+      await reorderScenesLocal(
+        project.id,
+        reordered.map((s) => s.id)
       );
-      if (!res.ok) throw new Error('Unable to reorder scenes.');
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(
@@ -188,16 +191,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
     const secondary = scenes[index + 1];
     setBusyId(primary.id);
     try {
-      const res = await apiFetch(`/api/projects/${project.id}/scenes/merge`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          primarySceneId: primary.id,
-          secondarySceneId: secondary.id,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to merge scenes.');
+      await mergeScenesLocal(project.id, primary.id, secondary.id);
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(
@@ -212,13 +206,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
     setBusyId(sceneId);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/scenes/${sceneId}/split`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to split scene.');
+      await splitSceneLocal(sceneId);
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(

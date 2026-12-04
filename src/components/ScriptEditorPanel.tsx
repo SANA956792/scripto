@@ -11,8 +11,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  bulkCorrectionsAction,
+  decideCorrection,
+  replaceCorrectionsForTranscript,
+  updateTranscript,
+} from '../lib/scriptoDb';
 import { CorrectionItem, TranscriptItem } from '../types/studio';
+import { parseJsonResponse } from '../utils/httpResponse';
 
 interface ScriptEditorPanelProps {
   projectId: string;
@@ -38,7 +44,6 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
   corrections,
   onUpdated,
 }) => {
-  const { apiFetch } = useAuth();
   const [activeTab, setActiveTab] = useState<
     'original' | 'corrections' | 'final'
   >('corrections');
@@ -76,11 +81,31 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setIsProofreading(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/projects/${projectId}/proofread`, {
+      const res = await fetch('/api/ai/proofread', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: transcript.originalText || transcript.finalText,
+          languageHint: transcript.detectedLanguage,
+          mode: 'full',
+        }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Proofreading failed.');
+      const data = await parseJsonResponse<{
+        corrections?: Array<{
+          category: CorrectionItem['category'];
+          originalSnippet: string;
+          suggestedSnippet: string;
+          reason: string;
+          isUncertain: boolean;
+        }>;
+      }>(res, 'Proofreading failed.');
+
+      await replaceCorrectionsForTranscript(
+        projectId,
+        transcript.id,
+        data.corrections || [],
+        { appendOnly: false }
+      );
       await onUpdated();
       setActiveTab('corrections');
     } catch (err: unknown) {
@@ -99,13 +124,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setBusyCorrectionId(correctionId);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/corrections/${correctionId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to update correction.');
+      await decideCorrection(correctionId, status);
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(
@@ -122,16 +141,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setBusyCorrectionId('bulk');
     setErrorMsg(null);
     try {
-      const res = await apiFetch(
-        `/api/projects/${projectId}/corrections/bulk`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action }),
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Bulk action failed.');
+      await bulkCorrectionsAction(projectId, action);
       setConfirmRestoreOpen(false);
       await onUpdated();
     } catch (err: unknown) {
@@ -147,13 +157,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setIsSavingDraft(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/transcripts/${transcript.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ finalText: finalDraft }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to save script.');
+      await updateTranscript(transcript.id, { finalText: finalDraft });
       await onUpdated();
     } catch (err: unknown) {
       setErrorMsg(

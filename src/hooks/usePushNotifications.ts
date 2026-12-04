@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  claimDueLocalReminders,
+  markLocalReminderSent,
+} from '../lib/scriptoDb';
 
 export type PushPermissionState = NotificationPermission | 'unsupported';
 
@@ -14,20 +17,67 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+function isNotificationSupported(): boolean {
+  return typeof window !== 'undefined' && 'Notification' in window;
+}
+
 function isPushApiSupported(): boolean {
   return (
-    typeof window !== 'undefined' &&
-    'Notification' in window &&
+    isNotificationSupported() &&
     'serviceWorker' in navigator &&
     'PushManager' in window
   );
 }
 
+async function showBrowserNotification(payload: {
+  title: string;
+  body: string;
+  url: string;
+  tag: string;
+}): Promise<boolean> {
+  if (!isNotificationSupported() || Notification.permission !== 'granted') {
+    return false;
+  }
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const registration = await navigator.serviceWorker.ready;
+      if (registration && typeof registration.showNotification === 'function') {
+        await registration.showNotification(payload.title, {
+          body: payload.body,
+          icon: '/api/branding/logo',
+          badge: '/api/branding/logo',
+          tag: payload.tag,
+          requireInteraction: true,
+          data: { url: payload.url },
+        });
+        return true;
+      }
+    }
+  } catch {
+    // Fall through to standard Notification constructor
+  }
+
+  try {
+    const n = new Notification(payload.title, {
+      body: payload.body,
+      icon: '/api/branding/logo',
+      tag: payload.tag,
+    });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function usePushNotifications() {
-  const { user, apiFetch } = useAuth();
-  const [supported] = useState<boolean>(() => isPushApiSupported());
+  const [supported] = useState<boolean>(() => isNotificationSupported());
   const [permission, setPermission] = useState<PushPermissionState>(() =>
-    isPushApiSupported() ? Notification.permission : 'unsupported'
+    isNotificationSupported() ? Notification.permission : 'unsupported'
   );
   const [isSubscribed, setIsSubscribed] = useState(false);
   const [isSubscribing, setIsSubscribing] = useState(false);
@@ -38,75 +88,88 @@ export function usePushNotifications() {
     if (!supported) {
       setPermission('unsupported');
       setIsSubscribed(false);
+      setActiveSubscriptionCount(0);
       return;
     }
 
     const currentPerm = Notification.permission;
     setPermission(currentPerm);
 
-    if (!user) {
+    if (currentPerm !== 'granted') {
       setIsSubscribed(false);
       setActiveSubscriptionCount(0);
+      return;
+    }
+
+    if (!isPushApiSupported()) {
+      setIsSubscribed(true);
+      setActiveSubscriptionCount(1);
       return;
     }
 
     try {
       const registration = await navigator.serviceWorker.ready;
       let browserSub = await registration.pushManager.getSubscription();
-
-      const statusRes = await apiFetch('/api/push/status');
-      const statusData = await statusRes.json().catch(() => ({}));
-      const serverCount = Number(statusData.activeSubscriptions || 0);
-      setActiveSubscriptionCount(serverCount);
-
-      // Re-sync existing browser push subscription to server if granted and missing server-side
-      if (currentPerm === 'granted' && browserSub) {
-        const subJson = browserSub.toJSON();
-        const serverEndpoints: string[] = Array.isArray(statusData.subscriptions)
-          ? statusData.subscriptions.map((s: { endpoint: string }) => s.endpoint)
-          : [];
-        if (!serverEndpoints.includes(browserSub.endpoint)) {
-          await apiFetch('/api/push/subscribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ subscription: subJson }),
-          });
-          setActiveSubscriptionCount((prev) => Math.max(1, prev));
-        }
-        setIsSubscribed(true);
-      } else {
-        // Also if granted but browser lost its subscription, silently re-subscribe
-        if (currentPerm === 'granted' && !browserSub) {
-          const keyRes = await apiFetch('/api/push/vapid-public-key');
-          if (keyRes.ok) {
-            const { publicKey } = await keyRes.json();
-            if (publicKey) {
-              const appKey = urlBase64ToUint8Array(publicKey);
-              browserSub = await registration.pushManager.subscribe({
+      if (!browserSub) {
+        const keyRes = await fetch('/api/push/vapid-public-key');
+        if (keyRes.ok) {
+          const { publicKey } = await keyRes.json();
+          if (publicKey) {
+            const appKey = urlBase64ToUint8Array(publicKey);
+            browserSub = await registration.pushManager
+              .subscribe({
                 userVisibleOnly: true,
                 applicationServerKey: appKey.buffer as ArrayBuffer,
-              });
-              await apiFetch('/api/push/subscribe', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ subscription: browserSub.toJSON() }),
-              });
-              setActiveSubscriptionCount((prev) => Math.max(1, prev));
-              setIsSubscribed(true);
-              return;
-            }
+              })
+              .catch(() => null);
           }
         }
-        setIsSubscribed(Boolean(browserSub));
       }
+      setIsSubscribed(Boolean(browserSub) || currentPerm === 'granted');
+      setActiveSubscriptionCount(browserSub ? 1 : currentPerm === 'granted' ? 1 : 0);
     } catch {
-      // Keep quiet on passive sync; explicit actions report errors cleanly
+      setIsSubscribed(currentPerm === 'granted');
+      setActiveSubscriptionCount(currentPerm === 'granted' ? 1 : 0);
     }
-  }, [apiFetch, supported, user]);
+  }, [supported]);
 
   useEffect(() => {
     syncSubscriptionStatus();
   }, [syncSubscriptionStatus]);
+
+  // Background in-browser scheduler for local IndexedDB work & script deadline reminders
+  useEffect(() => {
+    if (!supported || permission !== 'granted') return;
+
+    let cancelled = false;
+    const checkDueReminders = async () => {
+      if (cancelled || Notification.permission !== 'granted') return;
+      try {
+        const dueItems = await claimDueLocalReminders();
+        for (const entry of dueItems) {
+          const shown = await showBrowserNotification({
+            title: entry.item.title,
+            body: entry.item.body,
+            url: entry.item.targetUrl || '/?section=scripts&tab=work',
+            tag: entry.item.dedupeKey || entry.item.id,
+          });
+          if (shown) {
+            await markLocalReminderSent(entry.store, entry.item);
+          }
+        }
+      } catch {
+        // Ignore transient IndexedDB read errors
+      }
+    };
+
+    const initialTimer = window.setTimeout(checkDueReminders, 2000);
+    const intervalId = window.setInterval(checkDueReminders, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [permission, supported]);
 
   const enableNotifications = useCallback(async (): Promise<boolean> => {
     setStatusError(null);
@@ -114,10 +177,6 @@ export function usePushNotifications() {
       setStatusError(
         'Push notifications are not supported in this browser. On iOS, install this app to your Home Screen first.'
       );
-      return false;
-    }
-    if (!user) {
-      setStatusError('Please sign in to enable notifications.');
       return false;
     }
 
@@ -137,37 +196,30 @@ export function usePushNotifications() {
         return false;
       }
 
-      const registration = await navigator.serviceWorker.ready;
-      const keyRes = await apiFetch('/api/push/vapid-public-key');
-      const keyData = await keyRes.json().catch(() => ({}));
-      if (!keyRes.ok || !keyData.publicKey) {
-        throw new Error(
-          keyData.error || 'Unable to load push notification key from server.'
-        );
-      }
-
-      let subscription = await registration.pushManager.getSubscription();
-      if (!subscription) {
-        const appKey = urlBase64ToUint8Array(keyData.publicKey);
-        subscription = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: appKey.buffer as ArrayBuffer,
-        });
-      }
-
-      const saveRes = await apiFetch('/api/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription: subscription.toJSON() }),
-      });
-      const saveData = await saveRes.json().catch(() => ({}));
-      if (!saveRes.ok) {
-        throw new Error(
-          saveData.error || 'Unable to save push subscription.'
-        );
+      if (isPushApiSupported()) {
+        try {
+          const registration = await navigator.serviceWorker.ready;
+          const keyRes = await fetch('/api/push/vapid-public-key');
+          const keyData = await keyRes.json().catch(() => ({}));
+          if (keyRes.ok && keyData.publicKey) {
+            const existingSub = await registration.pushManager.getSubscription();
+            if (!existingSub) {
+              const appKey = urlBase64ToUint8Array(keyData.publicKey);
+              await registration.pushManager
+                .subscribe({
+                  userVisibleOnly: true,
+                  applicationServerKey: appKey.buffer as ArrayBuffer,
+                })
+                .catch(() => null);
+            }
+          }
+        } catch {
+          // Local Notification API remains active even if PushManager registration is unavailable
+        }
       }
 
       setIsSubscribed(true);
+      setActiveSubscriptionCount(1);
       await syncSubscriptionStatus();
       return true;
     } catch (err: unknown) {
@@ -180,25 +232,22 @@ export function usePushNotifications() {
     } finally {
       setIsSubscribing(false);
     }
-  }, [apiFetch, supported, syncSubscriptionStatus, user]);
+  }, [supported, syncSubscriptionStatus]);
 
   const disableNotifications = useCallback(async (): Promise<void> => {
     setStatusError(null);
     if (!supported) return;
     setIsSubscribing(true);
     try {
-      const registration = await navigator.serviceWorker.ready;
-      const subscription = await registration.pushManager.getSubscription();
-      if (subscription) {
-        await apiFetch('/api/push/unsubscribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ endpoint: subscription.endpoint }),
-        }).catch(() => undefined);
-        await subscription.unsubscribe();
+      if (isPushApiSupported()) {
+        const registration = await navigator.serviceWorker.ready;
+        const subscription = await registration.pushManager.getSubscription();
+        if (subscription) {
+          await subscription.unsubscribe().catch(() => undefined);
+        }
       }
       setIsSubscribed(false);
-      await syncSubscriptionStatus();
+      setActiveSubscriptionCount(0);
     } catch (err: unknown) {
       setStatusError(
         err instanceof Error
@@ -208,18 +257,45 @@ export function usePushNotifications() {
     } finally {
       setIsSubscribing(false);
     }
-  }, [apiFetch, supported, syncSubscriptionStatus]);
+  }, [supported]);
 
   const sendTestNotification = useCallback(async (): Promise<{
     ok: boolean;
     error?: string;
   }> => {
     setStatusError(null);
+    if (!supported || Notification.permission !== 'granted') {
+      const msg =
+        'Notification permission is not enabled yet. Click Enable Notifications first.';
+      setStatusError(msg);
+      return { ok: false, error: msg };
+    }
+
     try {
-      const res = await apiFetch('/api/push/test', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = data.error || 'Unable to send test notification.';
+      if (isPushApiSupported()) {
+        const registration = await navigator.serviceWorker.ready;
+        const sub = await registration.pushManager.getSubscription();
+        if (sub) {
+          const res = await fetch('/api/push/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ subscription: sub.toJSON() }),
+          });
+          if (res.ok) {
+            return { ok: true };
+          }
+        }
+      }
+
+      const shown = await showBrowserNotification({
+        title: 'Scripto',
+        body: 'Notifications are active on this browser for your scheduled tasks and script deadlines.',
+        url: '/?section=scripts&tab=work',
+        tag: `test-${Date.now()}`,
+      });
+
+      if (!shown) {
+        const msg = 'Unable to send test notification.';
         setStatusError(msg);
         return { ok: false, error: msg };
       }
@@ -230,7 +306,7 @@ export function usePushNotifications() {
       setStatusError(msg);
       return { ok: false, error: msg };
     }
-  }, [apiFetch]);
+  }, [supported]);
 
   return {
     supported,

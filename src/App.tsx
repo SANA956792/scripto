@@ -14,7 +14,6 @@ import {
   Keyboard,
   LayoutDashboard,
   Loader2,
-  LogOut,
   Menu,
   Mic,
   Moon,
@@ -27,7 +26,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { BrandingProvider, useBranding } from './contexts/BrandingContext';
 import { ThemeProvider, useTheme } from './contexts/ThemeContext';
 import { usePushNotifications } from './hooks/usePushNotifications';
@@ -41,14 +39,22 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { SceneManagerPanel } from './components/SceneManagerPanel';
 import { VoiceRecorderPanel } from './components/VoiceRecorderPanel';
 import {
+  createProject,
+  DashboardPayload,
+  deleteProject,
+  getDashboardPayload,
+  getProjectWorkspace,
+  listProjects,
+  updateLocalProfile,
+  updateProjectReview,
+} from './lib/scriptoDb';
+import {
   LANGUAGE_OPTIONS,
   LanguageMode,
   PLATFORM_OPTIONS,
   PlatformFormat,
-  Profile,
   ProjectSummary,
   ProjectWorkspaceData,
-  RecordingItem,
 } from './types/studio';
 
 type NavSection =
@@ -63,17 +69,6 @@ type NavSection =
   | 'workspace';
 
 type ScriptsTab = 'scripts' | 'work';
-
-interface DashboardPayload {
-  profile: Profile;
-  stats: {
-    totalScripts: number;
-    totalRecordings: number;
-    totalExports: number;
-  };
-  recentScripts: ProjectSummary[];
-  processingHistory: RecordingItem[];
-}
 
 const NAV_ITEMS: Array<{
   id: NavSection;
@@ -117,7 +112,6 @@ function getInitialRoute(): {
   const rawTab = params.get('tab');
   const urlProjectId = params.get('projectId');
 
-  // Map legacy notification/bookmark section=work cleanly into My Scripts -> My Work tab
   if (rawSection === 'work') {
     return { section: 'scripts', scriptsTab: 'work', projectId: null };
   }
@@ -185,8 +179,6 @@ function formatScriptDateLabel(dateStr: string): string {
 }
 
 const StudioShell: React.FC = () => {
-  const { user, loading, authError, signInWithGoogle, logout, apiFetch } =
-    useAuth();
   const { theme, setTheme, toggleTheme } = useTheme();
   const {
     branding,
@@ -332,7 +324,7 @@ const StudioShell: React.FC = () => {
     []
   );
 
-  // Sync SPA browser Back / Forward buttons cleanly without losing auth session
+  // Sync SPA browser Back / Forward buttons cleanly
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const initUrl = new URL(window.location.href);
@@ -434,42 +426,32 @@ const StudioShell: React.FC = () => {
 
   const loadOverview = useCallback(
     async (options?: { silent?: boolean }) => {
-      if (!user) return;
       if (!options?.silent) {
         setIsLoadingData(true);
       }
       setGlobalError(null);
       try {
-        const [meRes, projRes] = await Promise.all([
-          apiFetch('/api/me'),
-          apiFetch('/api/projects'),
+        const [meData, allProjects] = await Promise.all([
+          getDashboardPayload(),
+          listProjects(),
         ]);
-        if (!meRes.ok || !projRes.ok) {
-          const failedRes = !meRes.ok ? meRes : projRes;
-          const errBody = await failedRes.json().catch(() => ({}));
-          throw new Error(
-            errBody.error || 'Failed to load Scripto workspace.'
-          );
-        }
-        const meData: DashboardPayload = await meRes.json();
-        const projData: { projects: ProjectSummary[] } = await projRes.json();
 
         setDashboard(meData);
-        setProjects(projData.projects);
-        setSettingsName(meData.profile.displayName || '');
+        setProjects(allProjects);
+        setSettingsName(meData.profile.displayName || 'Creator');
         setSettingsLang(meData.profile.preferredLanguage || 'auto');
 
         if (
           !activeProjectIdRef.current &&
-          projData.projects.length > 0 &&
+          allProjects.length > 0 &&
           activeNavRef.current !== 'record'
         ) {
-          setActiveProjectId(projData.projects[0].id);
+          setActiveProjectId(allProjects[0].id);
         }
       } catch (err: unknown) {
         if (!options?.silent) {
           setGlobalError(
-            err instanceof Error ? err.message : 'Unable to connect to studio.'
+            err instanceof Error ? err.message : 'Unable to load local studio.'
           );
         }
       } finally {
@@ -478,21 +460,19 @@ const StudioShell: React.FC = () => {
         }
       }
     },
-    [user, apiFetch]
+    []
   );
 
   const loadProjectWorkspace = useCallback(
     async (projectId: string, options?: { silent?: boolean }) => {
-      if (!user || !projectId) return;
+      if (!projectId) return;
       const isDifferentProject =
         !workspaceRef.current || workspaceRef.current.project.id !== projectId;
       if (!options?.silent && isDifferentProject) {
         setIsLoadingWorkspace(true);
       }
       try {
-        const res = await apiFetch(`/api/projects/${projectId}`);
-        if (!res.ok) throw new Error('Unable to load script project.');
-        const data: ProjectWorkspaceData = await res.json();
+        const data = await getProjectWorkspace(projectId);
         setWorkspace(data);
       } catch (err: unknown) {
         if (!options?.silent) {
@@ -506,27 +486,20 @@ const StudioShell: React.FC = () => {
         }
       }
     },
-    [user, apiFetch]
+    []
   );
 
   useEffect(() => {
-    if (user) {
-      loadOverview();
-    } else {
-      setDashboard(null);
-      setProjects([]);
-      setWorkspace(null);
-      setActiveProjectId(null);
-    }
-  }, [user, loadOverview]);
+    loadOverview();
+  }, [loadOverview]);
 
   useEffect(() => {
-    if (user && activeProjectId) {
+    if (activeProjectId) {
       loadProjectWorkspace(activeProjectId, {
         silent: activeNavRef.current === 'record',
       });
     }
-  }, [user, activeProjectId, loadProjectWorkspace]);
+  }, [activeProjectId, loadProjectWorkspace]);
 
   const openProjectWorkspace = async (
     projectId: string,
@@ -541,23 +514,17 @@ const StudioShell: React.FC = () => {
     setIsCreatingProject(true);
     setGlobalError(null);
     try {
-      const res = await apiFetch('/api/projects', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: newTitle.trim() || 'Untitled Script',
-          description: newDescription.trim(),
-          languageMode: newLang,
-          platformFormat: newPlatform,
-        }),
+      const created = await createProject({
+        title: newTitle.trim() || 'Untitled Script',
+        description: newDescription.trim(),
+        languageMode: newLang,
+        platformFormat: newPlatform,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create script.');
       setNewTitle('');
       setNewDescription('');
       setNewScriptModalOpen(false);
       await loadOverview();
-      await openProjectWorkspace(data.project.id, 'workspace');
+      await openProjectWorkspace(created.id, 'workspace');
     } catch (err: unknown) {
       setGlobalError(
         err instanceof Error ? err.message : 'Unable to create script.'
@@ -569,10 +536,7 @@ const StudioShell: React.FC = () => {
 
   const handleDeleteProject = async (projectId: string) => {
     try {
-      const res = await apiFetch(`/api/projects/${projectId}`, {
-        method: 'DELETE',
-      });
-      if (!res.ok) throw new Error('Unable to delete project.');
+      await deleteProject(projectId);
       setConfirmDeleteProjectId(null);
       if (activeProjectId === projectId) {
         setActiveProjectId(null);
@@ -594,22 +558,14 @@ const StudioShell: React.FC = () => {
     setIsUpdatingReview(true);
     setGlobalError(null);
     try {
-      const res = await apiFetch(`/api/projects/${project.id}/review`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: decision }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to update script status.');
-      }
+      const updated = await updateProjectReview(project.id, decision);
 
       const updatedProj = {
         ...project,
-        status: data.project.status,
-        selectedDate: data.project.selectedDate ?? null,
-        reminderScheduledAt: data.project.reminderScheduledAt ?? null,
-        reminderStatus: data.project.reminderStatus ?? 'none',
+        status: updated.status,
+        selectedDate: updated.selectedDate ?? null,
+        reminderScheduledAt: updated.reminderScheduledAt ?? null,
+        reminderStatus: updated.reminderStatus ?? 'none',
       };
       setProjects((prev) =>
         prev.map((item) => (item.id === project.id ? updatedProj : item))
@@ -649,24 +605,11 @@ const StudioShell: React.FC = () => {
 
     setIsUpdatingReview(true);
     try {
-      const res = await apiFetch(
-        `/api/projects/${datePickerProject.id}/review`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            status: 'ACCEPTED',
-            selectedDate: completionDateDraft,
-          }),
-        }
+      await updateProjectReview(
+        datePickerProject.id,
+        'ACCEPTED',
+        completionDateDraft
       );
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(
-          data.error || 'Unable to save Completion / Submission Date.'
-        );
-      }
-
       setDatePickerProject(null);
       await loadOverview();
     } catch (err: unknown) {
@@ -685,16 +628,11 @@ const StudioShell: React.FC = () => {
     setIsSavingSettings(true);
     setSettingsSavedMsg(false);
     try {
-      const res = await apiFetch('/api/me', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          displayName: settingsName,
-          preferredLanguage: settingsLang,
-          themePreference: theme,
-        }),
+      await updateLocalProfile({
+        displayName: settingsName,
+        preferredLanguage: settingsLang,
+        themePreference: theme,
       });
-      if (!res.ok) throw new Error('Failed to save settings.');
       setSettingsSavedMsg(true);
       await loadOverview();
     } catch (err: unknown) {
@@ -718,7 +656,7 @@ const StudioShell: React.FC = () => {
     try {
       await uploadLogo(file);
       setBrandingSuccessMsg(
-        'Logo uploaded and applied across the header, login page, dashboard, favicon, and app icon.'
+        'Logo uploaded and applied across the header, dashboard, favicon, and app icon.'
       );
     } catch (err: unknown) {
       setBrandingErrorMsg(
@@ -739,136 +677,6 @@ const StudioShell: React.FC = () => {
       );
     }
   };
-
-  if (loading) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-slate-50 dark:bg-slate-950">
-        <img
-          src={branding.logoUrl}
-          alt="Scripto Logo"
-          className="h-14 w-auto max-w-[180px] object-contain"
-        />
-        <div className="flex items-center gap-3 text-sm font-medium text-slate-600 dark:text-slate-300">
-          <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
-          <span>Loading Scripto...</span>
-        </div>
-      </div>
-    );
-  }
-
-  // Sign-In Gate
-  if (!user) {
-    return (
-      <div className="flex min-h-screen flex-col bg-slate-50 dark:bg-slate-950">
-        <header className="flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center gap-3 shrink-0">
-            <img
-              src={branding.logoUrl}
-              alt="Scripto Logo"
-              className="h-9 w-auto max-w-[140px] object-contain shrink-0"
-            />
-            <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              Scripto
-            </span>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <PWAInstallButton />
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label="Toggle color theme"
-              className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              {theme === 'dark' ? (
-                <Sun className="h-4 w-4" />
-              ) : (
-                <Moon className="h-4 w-4" />
-              )}
-            </button>
-          </div>
-        </header>
-
-        <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-6 py-12">
-          <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12">
-            <div className="lg:col-span-7">
-              <div className="mb-5 flex items-center">
-                <img
-                  src={branding.logoUrl}
-                  alt="Scripto"
-                  className="h-14 w-auto max-w-[200px] object-contain"
-                />
-              </div>
-              <p className="text-xs font-semibold tracking-wide text-indigo-600 dark:text-indigo-400">
-                Malayalam &amp; English Voice-to-Script Workspace
-              </p>
-              <h1 className="mt-3 text-balance text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl dark:text-slate-100">
-                Turn spoken Malayalam and English into production-ready scripts.
-              </h1>
-              <p className="mt-4 max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-300">
-                Record live speech or upload audio, preserve your verbatim
-                original transcript, review lossless spelling and grammar
-                suggestions, organize scenes for YouTube or Reels, and export
-                clean DOCX, PDF, and TXT documents.
-              </p>
-
-              <div className="mt-8 flex flex-wrap items-center gap-4">
-                <button
-                  type="button"
-                  onClick={signInWithGoogle}
-                  className="inline-flex items-center gap-2.5 rounded-lg bg-indigo-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-indigo-700"
-                >
-                  Continue with Google
-                  <ChevronRight className="h-4 w-4" />
-                </button>
-              </div>
-
-              {authError && (
-                <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
-                  {authError}
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-5">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Built for Bilingual Creators
-              </h2>
-              <div className="mt-4 space-y-4 text-sm">
-                <div className="border-b border-slate-100 pb-3 dark:border-slate-800">
-                  <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Verbatim Malayalam + English Transcription
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    Speech stays in the exact language spoken without unwanted
-                    translation.
-                  </p>
-                </div>
-                <div className="border-b border-slate-100 pb-3 dark:border-slate-800">
-                  <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Lossless Proofreading Controls
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    Accept or reject every spelling, punctuation, and spacing
-                    suggestion individually.
-                  </p>
-                </div>
-                <div>
-                  <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Scene Manager &amp; Unicode Exports
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    Organize scenes for Reels, Shorts, or YouTube and download
-                    DOCX, PDF, and TXT.
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </main>
-        <OfflineBanner />
-      </div>
-    );
-  }
 
   const filteredProjects = projects.filter((p) =>
     p.title.toLowerCase().includes(scriptSearch.trim().toLowerCase())
@@ -923,23 +731,13 @@ const StudioShell: React.FC = () => {
         </nav>
 
         <div className="border-t border-slate-200 p-4 dark:border-slate-800">
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {dashboard?.profile.displayName || user.displayName || 'Creator'}
-              </p>
-              <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                {user.email}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={logout}
-              title="Sign out"
-              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {dashboard?.profile.displayName || 'Creator'}
+            </p>
+            <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Private Browser Workspace
+            </p>
           </div>
         </div>
       </aside>
@@ -993,14 +791,12 @@ const StudioShell: React.FC = () => {
               })}
             </nav>
             <div className="border-t border-slate-200 p-4 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={logout}
-                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400"
-              >
-                <LogOut className="h-4 w-4" />
-                Sign Out
-              </button>
+              <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {dashboard?.profile.displayName || 'Creator'}
+              </p>
+              <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                Private Browser Workspace
+              </p>
             </div>
           </aside>
         </div>
@@ -1085,7 +881,6 @@ const StudioShell: React.FC = () => {
           {/* 1. DASHBOARD */}
           {activeNav === 'dashboard' && (
             <div className="mx-auto max-w-6xl space-y-8">
-              {/* Quick Actions & Overview */}
               <div className="flex flex-wrap items-end justify-between gap-4">
                 <div className="flex items-center gap-4">
                   <img
@@ -1174,35 +969,37 @@ const StudioShell: React.FC = () => {
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Recently Edited Scripts
                     </h2>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigateTo('scripts', activeProjectId, false, 'scripts')
+                      }
+                      className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      View All
+                    </button>
+                  </div>
+
+                  {projects.length === 0 ? (
+                    <div className="py-10 text-center">
+                      <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                        No scripts created yet
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        Start by recording voice or uploading an audio file.
+                      </p>
                       <button
                         type="button"
-                        onClick={() => navigateTo('scripts', activeProjectId, false, 'scripts')}
-                        className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                        onClick={() => {
+                          setWorkspace(null);
+                          navigateTo('record', null);
+                        }}
+                        className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700"
                       >
-                        View All
+                        <Mic className="h-3.5 w-3.5" />
+                        Start Live Dictation
                       </button>
                     </div>
-
-                    {projects.length === 0 ? (
-                      <div className="py-10 text-center">
-                        <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                          No scripts created yet
-                        </p>
-                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                          Start by recording voice or uploading an audio file.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setWorkspace(null);
-                            navigateTo('record', null);
-                          }}
-                          className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700"
-                        >
-                          <Mic className="h-3.5 w-3.5" />
-                          Start Live Dictation
-                        </button>
-                      </div>
                   ) : (
                     <div className="divide-y divide-slate-100 dark:divide-slate-800">
                       {projects.slice(0, 6).map((p) => (
@@ -1386,7 +1183,7 @@ const StudioShell: React.FC = () => {
             />
           )}
 
-          {/* 4. MY SCRIPTS (Single menu item with two separate tabs: Scripts & My Work) */}
+          {/* 4. MY SCRIPTS */}
           {activeNav === 'scripts' && (
             <div className="mx-auto max-w-6xl space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
@@ -1410,7 +1207,9 @@ const StudioShell: React.FC = () => {
                     type="button"
                     role="tab"
                     aria-selected={scriptsTab === 'scripts'}
-                    onClick={() => navigateTo('scripts', activeProjectId, false, 'scripts')}
+                    onClick={() =>
+                      navigateTo('scripts', activeProjectId, false, 'scripts')
+                    }
                     className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
                       scriptsTab === 'scripts'
                         ? 'bg-white text-indigo-700 shadow-sm dark:bg-slate-800 dark:text-indigo-300'
@@ -1433,7 +1232,9 @@ const StudioShell: React.FC = () => {
                     type="button"
                     role="tab"
                     aria-selected={scriptsTab === 'work'}
-                    onClick={() => navigateTo('scripts', activeProjectId, false, 'work')}
+                    onClick={() =>
+                      navigateTo('scripts', activeProjectId, false, 'work')
+                    }
                     className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
                       scriptsTab === 'work'
                         ? 'bg-white text-indigo-700 shadow-sm dark:bg-slate-800 dark:text-indigo-300'
@@ -1471,209 +1272,217 @@ const StudioShell: React.FC = () => {
                   </div>
 
                   {filteredProjects.length === 0 ? (
-                <div className="rounded-xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
-                  <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                    No matching scripts found
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setNewScriptModalOpen(true)}
-                    className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Create New Script
-                  </button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                  {filteredProjects.map((p) => {
-                    const normalizedStatus =
-                      p.status === 'ACCEPTED' || p.status === 'REJECTED'
-                        ? p.status
-                        : 'PENDING';
-                    return (
-                      <div
-                        key={p.id}
-                        className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                    <div className="rounded-xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
+                      <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                        No matching scripts found
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setNewScriptModalOpen(true)}
+                        className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700"
                       >
-                        <div>
-                          <div className="flex items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openProjectWorkspace(p.id)}
-                              className="text-left text-base font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400"
-                            >
-                              {p.title}
-                            </button>
-                            <div
-                              className="relative flex items-center gap-1 shrink-0"
-                              data-review-menu-root
-                            >
-                              <button
-                                type="button"
-                                disabled={isUpdatingReview}
-                                onClick={() =>
-                                  setReviewMenuProjectId((prev) =>
-                                    prev === p.id ? null : p.id
-                                  )
-                                }
-                                title="Accept or Reject script"
-                                aria-label="Accept or Reject script"
-                                className="rounded-md p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/40"
-                              >
-                                <Check className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteProjectId(p.id)}
-                                title="Delete script"
-                                aria-label="Delete script"
-                                className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
-
-                              {reviewMenuProjectId === p.id && (
-                                <div className="absolute right-0 top-8 z-30 w-36 rounded-lg border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                        <Plus className="h-3.5 w-3.5" />
+                        Create New Script
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                      {filteredProjects.map((p) => {
+                        const normalizedStatus =
+                          p.status === 'ACCEPTED' || p.status === 'REJECTED'
+                            ? p.status
+                            : 'PENDING';
+                        return (
+                          <div
+                            key={p.id}
+                            className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                          >
+                            <div>
+                              <div className="flex items-start justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openProjectWorkspace(p.id)}
+                                  className="text-left text-base font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400"
+                                >
+                                  {p.title}
+                                </button>
+                                <div
+                                  className="relative flex items-center gap-1 shrink-0"
+                                  data-review-menu-root
+                                >
                                   <button
                                     type="button"
                                     disabled={isUpdatingReview}
                                     onClick={() =>
-                                      handleSelectScriptReview(p, 'ACCEPTED')
+                                      setReviewMenuProjectId((prev) =>
+                                        prev === p.id ? null : p.id
+                                      )
                                     }
-                                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/50"
+                                    title="Accept or Reject script"
+                                    aria-label="Accept or Reject script"
+                                    className="rounded-md p-1 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/40"
                                   >
-                                    <span>✓ Accept</span>
+                                    <Check className="h-4 w-4" />
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={isUpdatingReview}
                                     onClick={() =>
-                                      handleSelectScriptReview(p, 'REJECTED')
+                                      setConfirmDeleteProjectId(p.id)
                                     }
-                                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950/50"
+                                    title="Delete script"
+                                    aria-label="Delete script"
+                                    className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
                                   >
-                                    <span>✕ Reject</span>
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+
+                                  {reviewMenuProjectId === p.id && (
+                                    <div className="absolute right-0 top-8 z-30 w-36 rounded-lg border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                                      <button
+                                        type="button"
+                                        disabled={isUpdatingReview}
+                                        onClick={() =>
+                                          handleSelectScriptReview(p, 'ACCEPTED')
+                                        }
+                                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/50"
+                                      >
+                                        <span>✓ Accept</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isUpdatingReview}
+                                        onClick={() =>
+                                          handleSelectScriptReview(p, 'REJECTED')
+                                        }
+                                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950/50"
+                                      >
+                                        <span>✕ Reject</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                                {PLATFORM_OPTIONS.find(
+                                  (o) => o.value === p.platformFormat
+                                )?.label || p.platformFormat}{' '}
+                                · {p.detectedLanguage || p.languageMode}
+                              </p>
+
+                              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px]">
+                                <span
+                                  className={`rounded px-2 py-0.5 font-semibold uppercase tracking-wide ${
+                                    normalizedStatus === 'ACCEPTED'
+                                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                      : normalizedStatus === 'REJECTED'
+                                        ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {normalizedStatus}
+                                </span>
+
+                                {normalizedStatus === 'ACCEPTED' &&
+                                  (p.selectedDate ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDatePickerProject(p);
+                                        setCompletionDateDraft(
+                                          p.selectedDate || ''
+                                        );
+                                        setDatePickerError(null);
+                                      }}
+                                      title="Edit Completion / Submission Date"
+                                      className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50/70 px-2 py-0.5 font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200"
+                                    >
+                                      <Calendar className="h-3 w-3" />
+                                      <span>
+                                        {formatScriptDateLabel(p.selectedDate)}
+                                      </span>
+                                      <Edit3 className="h-2.5 w-2.5 opacity-75" />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDatePickerProject(p);
+                                        setCompletionDateDraft(
+                                          getTomorrowKolkataDateStr()
+                                        );
+                                        setDatePickerError(null);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                    >
+                                      <Calendar className="h-3 w-3" />
+                                      Set Completion / Submission Date
+                                    </button>
+                                  ))}
+                              </div>
+
+                              {normalizedStatus === 'ACCEPTED' && p.selectedDate && (
+                                <p className="mt-1.5 flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                  <Bell className="h-3 w-3 text-indigo-500" />
+                                  {p.reminderStatus === 'sent'
+                                    ? '1-day advance reminder sent'
+                                    : p.reminderStatus === 'past_skipped'
+                                      ? '1-day advance reminder window passed'
+                                      : 'Reminder: Day before at 9:00 AM IST'}
+                                </p>
+                              )}
+
+                              <p className="font-mono-tabular mt-3 text-xs text-slate-600 dark:text-slate-300">
+                                {p.wordCount || 0} words · {p.sceneCount || 0}{' '}
+                                scenes · {p.recordingCount || 0} audio files
+                              </p>
+                            </div>
+
+                            {confirmDeleteProjectId === p.id ? (
+                              <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-100">
+                                <p className="font-medium">
+                                  Delete this script and all its audio files?
+                                </p>
+                                <div className="mt-2 flex gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteProject(p.id)}
+                                    className="rounded-md bg-rose-600 px-2.5 py-1 font-medium text-white"
+                                  >
+                                    Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmDeleteProjectId(null)
+                                    }
+                                    className="rounded-md border border-rose-300 px-2.5 py-1 font-medium"
+                                  >
+                                    Cancel
                                   </button>
                                 </div>
-                              )}
-                            </div>
-                          </div>
-
-                          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                            {PLATFORM_OPTIONS.find(
-                              (o) => o.value === p.platformFormat
-                            )?.label || p.platformFormat}{' '}
-                            · {p.detectedLanguage || p.languageMode}
-                          </p>
-
-                          <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px]">
-                            <span
-                              className={`rounded px-2 py-0.5 font-semibold uppercase tracking-wide ${
-                                normalizedStatus === 'ACCEPTED'
-                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                                  : normalizedStatus === 'REJECTED'
-                                    ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
-                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                              }`}
-                            >
-                              {normalizedStatus}
-                            </span>
-
-                            {normalizedStatus === 'ACCEPTED' &&
-                              (p.selectedDate ? (
+                              </div>
+                            ) : (
+                              <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
+                                <span className="font-mono-tabular text-slate-400">
+                                  {new Date(p.updatedAt).toLocaleDateString(
+                                    'en-IN'
+                                  )}
+                                </span>
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setDatePickerProject(p);
-                                    setCompletionDateDraft(p.selectedDate || '');
-                                    setDatePickerError(null);
-                                  }}
-                                  title="Edit Completion / Submission Date"
-                                  className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50/70 px-2 py-0.5 font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200"
+                                  onClick={() => openProjectWorkspace(p.id)}
+                                  className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
                                 >
-                                  <Calendar className="h-3 w-3" />
-                                  <span>
-                                    {formatScriptDateLabel(p.selectedDate)}
-                                  </span>
-                                  <Edit3 className="h-2.5 w-2.5 opacity-75" />
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  Open Studio
                                 </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDatePickerProject(p);
-                                    setCompletionDateDraft(
-                                      getTomorrowKolkataDateStr()
-                                    );
-                                    setDatePickerError(null);
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-300"
-                                >
-                                  <Calendar className="h-3 w-3" />
-                                  Set Completion / Submission Date
-                                </button>
-                              ))}
+                              </div>
+                            )}
                           </div>
-
-                          {normalizedStatus === 'ACCEPTED' && p.selectedDate && (
-                            <p className="mt-1.5 flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-                              <Bell className="h-3 w-3 text-indigo-500" />
-                              {p.reminderStatus === 'sent'
-                                ? '1-day advance reminder sent'
-                                : p.reminderStatus === 'past_skipped'
-                                  ? '1-day advance reminder window passed'
-                                  : 'Reminder: Day before at 9:00 AM IST'}
-                            </p>
-                          )}
-
-                          <p className="font-mono-tabular mt-3 text-xs text-slate-600 dark:text-slate-300">
-                            {p.wordCount || 0} words · {p.sceneCount || 0} scenes
-                            · {p.recordingCount || 0} audio files
-                          </p>
-                        </div>
-
-                        {confirmDeleteProjectId === p.id ? (
-                          <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-100">
-                            <p className="font-medium">
-                              Delete this script and all its audio files?
-                            </p>
-                            <div className="mt-2 flex gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteProject(p.id)}
-                                className="rounded-md bg-rose-600 px-2.5 py-1 font-medium text-white"
-                              >
-                                Delete
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteProjectId(null)}
-                                className="rounded-md border border-rose-300 px-2.5 py-1 font-medium"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
-                            <span className="font-mono-tabular text-slate-400">
-                              {new Date(p.updatedAt).toLocaleDateString('en-IN')}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => openProjectWorkspace(p.id)}
-                              className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
-                            >
-                              <FolderOpen className="h-3.5 w-3.5" />
-                              Open Studio
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </>
               ) : (
@@ -1682,7 +1491,7 @@ const StudioShell: React.FC = () => {
             </div>
           )}
 
-          {/* WORKSPACE (Script Editor + Audio + Scenes for active project) */}
+          {/* WORKSPACE */}
           {activeNav === 'workspace' && (
             <div className="mx-auto max-w-6xl space-y-6">
               {isLoadingWorkspace || !workspace ? (
@@ -1743,7 +1552,6 @@ const StudioShell: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Live Dictation + Script Editor + Sentence Proofreading */}
                   <LiveDictationPanel
                     projectId={workspace.project.id}
                     defaultVoiceTypingEnabled={false}
@@ -1761,7 +1569,6 @@ const StudioShell: React.FC = () => {
                     }}
                   />
 
-                  {/* Uploaded Audio Clips (Secondary) */}
                   {workspace.recordings.length > 0 && (
                     <div className="space-y-3">
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -1869,13 +1676,14 @@ const StudioShell: React.FC = () => {
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       Upload your own logo (PNG, JPG, SVG, or WEBP). Your exact
                       image is preserved in its original aspect ratio across the
-                      header, login page, dashboard, browser favicon, and app
-                      icon.
+                      header, dashboard, browser favicon, and app icon.
                     </p>
                   </div>
                   <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
                     <ImageIcon className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                    {branding.isCustom ? 'Custom Uploaded Logo' : 'Active Studio Logo'}
+                    {branding.isCustom
+                      ? 'Custom Uploaded Logo'
+                      : 'Active Studio Logo'}
                   </span>
                 </div>
 
@@ -1895,7 +1703,10 @@ const StudioShell: React.FC = () => {
                       </p>
                       <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                         Format:{' '}
-                        {branding.mimeType.replace('image/', '').toUpperCase().replace('+XML', '')}
+                        {branding.mimeType
+                          .replace('image/', '')
+                          .toUpperCase()
+                          .replace('+XML', '')}
                         {branding.width && branding.height
                           ? ` • ${branding.width} × ${branding.height} px`
                           : ''}
@@ -1956,8 +1767,8 @@ const StudioShell: React.FC = () => {
                   Studio Settings
                 </h1>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Manage your profile, default language preference, theme, and
-                  PWA installation.
+                  Manage your display name, default language preference, theme,
+                  and PWA installation.
                 </p>
 
                 <form onSubmit={handleSaveSettings} className="mt-6 space-y-4">
@@ -1970,18 +1781,6 @@ const StudioShell: React.FC = () => {
                       value={settingsName}
                       onChange={(e) => setSettingsName(e.target.value)}
                       className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Account Email
-                    </label>
-                    <input
-                      type="text"
-                      disabled
-                      value={user.email || ''}
-                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400"
                     />
                   </div>
 
@@ -2037,7 +1836,7 @@ const StudioShell: React.FC = () => {
                   <div className="flex items-center justify-between border-t border-slate-100 pt-4 dark:border-slate-800">
                     {settingsSavedMsg ? (
                       <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                        Settings saved to your profile.
+                        Settings saved to your browser workspace.
                       </span>
                     ) : (
                       <span />
@@ -2058,11 +1857,11 @@ const StudioShell: React.FC = () => {
                   Data Privacy &amp; AI Processing
                 </h2>
                 <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                  Recorded and uploaded audio files are stored privately under
-                  your account and transmitted securely to our server-side AI
-                  transcription provider only when you request transcription.
-                  Deleting a recording or script permanently removes the audio
-                  file and associated database records.
+                  All your scripts, recordings, scenes, and work tasks are
+                  stored privately inside this browser&apos;s local IndexedDB
+                  storage and are never publicly accessible to other visitors.
+                  Audio and text are sent to server-side AI only on demand when
+                  you transcribe, proofread, format, or generate scenes.
                 </p>
               </div>
             </div>
@@ -2210,14 +2009,14 @@ const StudioShell: React.FC = () => {
                   className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  An automatic push reminder is scheduled 1 day before this date
-                  at 9:00 AM IST.
+                  An automatic notification reminder is scheduled 1 day before
+                  this date at 9:00 AM IST.
                 </p>
               </div>
 
               {pushSupported && pushPermission === 'default' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2.5 text-xs text-indigo-900 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-200">
-                  <span>Enable push notifications to receive the reminder.</span>
+                  <span>Enable notifications to receive the reminder.</span>
                   <button
                     type="button"
                     disabled={isSubscribingPush}
@@ -2267,11 +2066,9 @@ const StudioShell: React.FC = () => {
 export default function App() {
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <BrandingProvider>
-          <StudioShell />
-        </BrandingProvider>
-      </AuthProvider>
+      <BrandingProvider>
+        <StudioShell />
+      </BrandingProvider>
     </ThemeProvider>
   );
 }
