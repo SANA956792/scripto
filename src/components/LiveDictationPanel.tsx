@@ -24,7 +24,18 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  buildParagraphSegments,
+  bulkCorrectionsAction,
+  decideCorrection,
+  detectTextLanguage,
+  ensureProjectAndTranscriptForLive,
+  getRecordingWithBlob,
+  replaceCorrectionsForTranscript,
+  saveManualScript,
+  saveRecordingLocal,
+  updateTranscript,
+} from '../lib/scriptoDb';
 import {
   CorrectionItem,
   LANGUAGE_OPTIONS,
@@ -49,7 +60,7 @@ import {
   removeLocalScriptDraft,
   writeLocalScriptDraft,
 } from '../utils/scriptDraftStorage';
-import { appendLiveParagraphChunk } from '../utils/scriptFormatter';
+import { appendLiveParagraphChunk, countWords } from '../utils/scriptFormatter';
 
 interface LiveDictationPanelProps {
   projectId?: string | null;
@@ -73,7 +84,6 @@ type DictationStatus =
   | 'error';
 
 type DictationErrorCategory =
-  | 'auth'
   | 'network'
   | 'microphone'
   | 'ai'
@@ -189,7 +199,6 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   onProjectCreated,
   onRefresh,
 }) => {
-  const { apiFetch, signInWithGoogle, user, getAccessToken } = useAuth();
 
   // Voice typing toggle + live status
   const [voiceTypingEnabled, setVoiceTypingEnabled] = useState<boolean>(
@@ -284,6 +293,10 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   const titleDraftRef = useRef(initialTitle || '');
   const languageModeRef = useRef<LanguageMode>(initialLanguageMode);
   const platformFormatRef = useRef<PlatformFormat>(initialPlatformFormat);
+  const scriptFormatTypeRef = useRef<ScriptFormatType>(
+    transcript?.scriptFormatType || 'narration'
+  );
+  const correctionsListRef = useRef<CorrectionItem[]>(initialCorrections);
   const textTabRef = useRef<'formatted' | 'corrected' | 'original'>('formatted');
 
   const editRevisionRef = useRef(0);
@@ -333,6 +346,14 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   }, [textTab]);
 
   useEffect(() => {
+    scriptFormatTypeRef.current = scriptFormatType;
+  }, [scriptFormatType]);
+
+  useEffect(() => {
+    correctionsListRef.current = correctionsList;
+  }, [correctionsList]);
+
+  useEffect(() => {
     if (typeof window !== 'undefined') {
       window.localStorage.setItem(
         `vs_align_${activeProjId || 'default'}`,
@@ -351,7 +372,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     (dirty: boolean, projIdOverride?: string | null) => {
       const targetProj =
         projIdOverride !== undefined ? projIdOverride : activeProjIdRef.current;
-      const key = buildScriptDraftKey('studio', user?.uid, targetProj);
+      const key = buildScriptDraftKey('studio', 'local', targetProj);
       writeLocalScriptDraft(key, {
         projectId: targetProj,
         transcriptId: activeTranscriptIdRef.current,
@@ -364,7 +385,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         updatedAt: Date.now(),
       });
     },
-    [user?.uid]
+    []
   );
 
   // Sync props when switching projects while idle (never overwrite unsaved local edits)
@@ -410,7 +431,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
     const hasUnsavedLocalEdits =
       editRevisionRef.current > savedRevisionRef.current;
-    const draftKey = buildScriptDraftKey('studio', user?.uid, nextProjId);
+    const draftKey = buildScriptDraftKey('studio', 'local', nextProjId);
     const localDraft = readLocalScriptDraft(draftKey);
     const dbUpdatedMs = transcript?.updatedAt
       ? new Date(transcript.updatedAt).getTime()
@@ -447,7 +468,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       savedRevisionRef.current = 0;
       setSaveStatus('idle');
       setDraftRecoveredMsg(
-        'Recovered unsaved script changes from your previous session and syncing to database...'
+        'Recovered unsaved script changes from your previous session and syncing to local studio...'
       );
     } else if (
       isProjectSwitch ||
@@ -490,7 +511,6 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     initialLanguageMode,
     initialPlatformFormat,
     initialTitle,
-    user?.uid,
   ]);
 
   // Auto-scroll live transcript view as words stream in
@@ -574,365 +594,354 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     render();
   }, []);
 
-  const openWebSocketSession = useCallback(
-    async (forceRefreshToken = false): Promise<void> => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setErrorCategory('network');
-        throw new Error(
-          'You are offline. Connect to the internet to start live voice dictation.'
-        );
+  const openWebSocketSession = useCallback(async (): Promise<void> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorCategory('network');
+      throw new Error(
+        'You are offline. Connect to the internet to start live voice dictation.'
+      );
+    }
+
+    if (!activeProjIdRef.current || !activeTranscriptIdRef.current) {
+      const ensured = await ensureProjectAndTranscriptForLive({
+        projectId: activeProjIdRef.current,
+        title: titleDraftRef.current.trim() || undefined,
+        languageMode: languageModeRef.current,
+        platformFormat: platformFormatRef.current,
+      });
+      if (ensured.project.id !== activeProjIdRef.current) {
+        removeLocalScriptDraft(buildScriptDraftKey('studio', 'local', null));
       }
-
-      if (!user) {
-        setErrorCategory('auth');
-        throw new Error('Authentication required. Please sign in to start live dictation.');
+      activeProjIdRef.current = ensured.project.id;
+      lastSyncedProjectIdRef.current = ensured.project.id;
+      setActiveProjId(ensured.project.id);
+      activeTranscriptIdRef.current = ensured.transcript.id;
+      setActiveTranscriptId(ensured.transcript.id);
+      if (!projectId && onProjectCreated) {
+        onProjectCreated(ensured.project.id);
       }
+    }
 
-      let token: string;
-      try {
-        token = await getAccessToken(forceRefreshToken);
-      } catch {
-        setErrorCategory(
-          typeof navigator !== 'undefined' && !navigator.onLine
-            ? 'network'
-            : 'auth'
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws/dictation`;
+
+    return new Promise<void>((resolve, reject) => {
+      wsAuthenticatedRef.current = false;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+      let settled = false;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'start',
+            languageMode: languageModeRef.current,
+            platformFormat: platformFormatRef.current,
+            originalText: originalTextRef.current,
+            finalText: finalTextRef.current || formattedTextRef.current,
+            formattedText: formattedTextRef.current || finalTextRef.current,
+            scriptFormatType: scriptFormatTypeRef.current,
+            segments: buildParagraphSegments(
+              formattedTextRef.current ||
+                finalTextRef.current ||
+                originalTextRef.current
+            ),
+            existingCorrectionKeys: correctionsListRef.current.map(
+              (c) => `${c.originalSnippet}:::${c.suggestedSnippet}`
+            ),
+          })
         );
-        throw new Error(
-          'Unable to verify your sign-in session. Check your internet connection or sign in again.'
-        );
-      }
+      };
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws/dictation`;
+      ws.onmessage = (event) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
 
-      return new Promise<void>((resolve, reject) => {
-        wsAuthenticatedRef.current = false;
-        const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
-        let settled = false;
-        let retryingFreshToken = false;
+        if (msg.type === 'ready') {
+          wsAuthenticatedRef.current = true;
+          reconnectAttemptsRef.current = 0;
+          setErrorCategory(null);
+          setErrorMsg(null);
+          wsSyncedRevisionRef.current = editRevisionRef.current;
 
-        ws.onopen = () => {
-          ws.send(
-            JSON.stringify({
-              type: 'auth',
-              token,
-              projectId: activeProjIdRef.current || undefined,
-              title: titleDraft.trim() || undefined,
-              languageMode,
-              platformFormat,
-            })
-          );
-        };
-
-        ws.onmessage = (event) => {
-          let msg: Record<string, unknown>;
-          try {
-            msg = JSON.parse(event.data);
-          } catch {
-            return;
+          if (
+            typeof msg.formattedText === 'string' &&
+            msg.formattedText.trim() &&
+            !formattedTextRef.current.trim()
+          ) {
+            formattedTextRef.current = msg.formattedText;
+            setFormattedText(msg.formattedText);
+          }
+          if (typeof msg.scriptFormatType === 'string') {
+            setScriptFormatType(msg.scriptFormatType as ScriptFormatType);
           }
 
-          if (msg.type === 'ready') {
-            wsAuthenticatedRef.current = true;
-            reconnectAttemptsRef.current = 0;
-            setErrorCategory(null);
-            setErrorMsg(null);
-            const projId = msg.projectId as string;
-            if (projId && projId !== activeProjIdRef.current) {
-              removeLocalScriptDraft(
-                buildScriptDraftKey('studio', user?.uid, null)
+          updateStatus(isPausedRef.current ? 'paused' : 'listening');
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        } else if (msg.type === 'interim') {
+          setInterimText((msg.text as string) || '');
+        } else if (msg.type === 'final') {
+          setInterimText('');
+          const chunkText =
+            typeof msg.text === 'string' ? msg.text.trim() : '';
+          const hasConcurrentManualEdits =
+            editRevisionRef.current > wsSyncedRevisionRef.current;
+
+          if (typeof msg.originalText === 'string' && msg.originalText.trim()) {
+            originalTextRef.current = msg.originalText;
+            setOriginalText(msg.originalText);
+          }
+
+          if (hasConcurrentManualEdits && chunkText) {
+            const mergedFormatted = appendLiveParagraphChunk(
+              formattedTextRef.current,
+              chunkText
+            );
+            const mergedFinal = appendLiveParagraphChunk(
+              finalTextRef.current || formattedTextRef.current,
+              chunkText
+            );
+            formattedTextRef.current = mergedFormatted;
+            finalTextRef.current = mergedFinal;
+            setFormattedText(mergedFormatted);
+            setFinalText(mergedFinal);
+            const nextWords = countEditorWords(mergedFormatted);
+            const nextLang = detectEditorLanguage(
+              mergedFormatted,
+              languageModeRef.current
+            );
+            setWordCount(nextWords);
+            setDetectedLanguage(nextLang);
+            editRevisionRef.current += 1;
+            wsSyncedRevisionRef.current = editRevisionRef.current;
+            persistLocalDraft(true, activeProjIdRef.current);
+
+            if (activeTranscriptIdRef.current) {
+              void updateTranscript(activeTranscriptIdRef.current, {
+                originalText: originalTextRef.current,
+                finalText: mergedFinal,
+                formattedText: mergedFormatted,
+                detectedLanguage: detectTextLanguage(mergedFormatted),
+                wordCount: countWords(mergedFormatted),
+                segmentsJson: buildParagraphSegments(mergedFormatted),
+              }).catch(() => undefined);
+            }
+
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'sync_text',
+                  finalText: mergedFinal,
+                  formattedText: mergedFormatted,
+                })
               );
             }
-            setActiveProjId(projId);
-            activeProjIdRef.current = projId;
-            lastSyncedProjectIdRef.current = projId;
-
-            const t = msg.transcript as TranscriptItem | undefined;
-            if (t) {
-              setActiveTranscriptId(t.id);
-              activeTranscriptIdRef.current = t.id;
-              const serverOrig = t.originalText || '';
-              const serverFinal = t.finalText || '';
-              const serverFormatted = t.formattedText || t.finalText || '';
-
-              // Preserve locally typed text if user already had unsaved edits before WS ready
-              if (
-                editRevisionRef.current > savedRevisionRef.current ||
-                (!serverFormatted && formattedTextRef.current.trim())
-              ) {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(
-                    JSON.stringify({
-                      type: 'sync_text',
-                      finalText: finalTextRef.current || formattedTextRef.current,
-                      formattedText:
-                        formattedTextRef.current || finalTextRef.current,
-                    })
-                  );
-                }
-                wsSyncedRevisionRef.current = editRevisionRef.current;
-              } else {
-                originalTextRef.current = serverOrig;
-                finalTextRef.current = serverFinal;
-                formattedTextRef.current = serverFormatted;
-                setOriginalText(serverOrig);
-                setFinalText(serverFinal);
-                setFormattedText(serverFormatted);
-                setScriptFormatType(t.scriptFormatType || 'narration');
-                setDetectedLanguage(t.detectedLanguage || languageModeRef.current);
-                setWordCount(t.wordCount || 0);
-              }
+          } else {
+            if (
+              typeof msg.finalText === 'string' &&
+              (msg.finalText.trim() || !finalTextRef.current.trim())
+            ) {
+              finalTextRef.current = msg.finalText;
+              setFinalText(msg.finalText);
             }
-
-            if (Array.isArray(msg.corrections)) {
-              setCorrectionsList(msg.corrections as CorrectionItem[]);
-            }
-
-            if (!projectId && onProjectCreated) {
-              onProjectCreated(projId);
-            }
-
-            updateStatus(isPausedRef.current ? 'paused' : 'listening');
-            if (!settled) {
-              settled = true;
-              resolve();
-            }
-          } else if (msg.type === 'interim') {
-            setInterimText((msg.text as string) || '');
-          } else if (msg.type === 'final') {
-            setInterimText('');
-            const chunkText =
-              typeof msg.text === 'string' ? msg.text.trim() : '';
-            const hasConcurrentManualEdits =
-              editRevisionRef.current > wsSyncedRevisionRef.current;
-
-            if (typeof msg.originalText === 'string' && msg.originalText.trim()) {
-              originalTextRef.current = msg.originalText;
-              setOriginalText(msg.originalText);
-            }
-
-            if (hasConcurrentManualEdits && chunkText) {
-              // Merge finalized voice chunk cleanly onto user's newer manual keystrokes without overwriting them
-              const mergedFormatted = appendLiveParagraphChunk(
-                formattedTextRef.current,
-                chunkText
-              );
-              const mergedFinal = appendLiveParagraphChunk(
-                finalTextRef.current || formattedTextRef.current,
-                chunkText
-              );
-              formattedTextRef.current = mergedFormatted;
-              finalTextRef.current = mergedFinal;
-              setFormattedText(mergedFormatted);
-              setFinalText(mergedFinal);
-              setWordCount(countEditorWords(mergedFormatted));
-              setDetectedLanguage(
-                detectEditorLanguage(mergedFormatted, languageModeRef.current)
-              );
-              editRevisionRef.current += 1;
-              wsSyncedRevisionRef.current = editRevisionRef.current;
-              persistLocalDraft(true, activeProjIdRef.current);
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(
-                  JSON.stringify({
-                    type: 'sync_text',
-                    finalText: mergedFinal,
-                    formattedText: mergedFormatted,
-                  })
-                );
-              }
-            } else {
-              // Apply server snapshot safely (never overwrite non-empty editor text with an empty string)
-              if (
-                typeof msg.finalText === 'string' &&
-                (msg.finalText.trim() || !finalTextRef.current.trim())
-              ) {
-                finalTextRef.current = msg.finalText;
-                setFinalText(msg.finalText);
-              }
-              if (
-                typeof msg.formattedText === 'string' &&
-                (msg.formattedText.trim() || !formattedTextRef.current.trim())
-              ) {
-                formattedTextRef.current = msg.formattedText;
-                setFormattedText(msg.formattedText);
-              }
-              if (typeof msg.scriptFormatType === 'string') {
-                setScriptFormatType(msg.scriptFormatType as ScriptFormatType);
-              }
-              if (typeof msg.detectedLanguage === 'string') {
-                setDetectedLanguage(msg.detectedLanguage);
-              }
-              if (typeof msg.wordCount === 'number') {
-                setWordCount(msg.wordCount);
-              }
-              savedRevisionRef.current = editRevisionRef.current;
-              wsSyncedRevisionRef.current = editRevisionRef.current;
-              persistLocalDraft(false, activeProjIdRef.current);
-              setSaveStatus('saved');
-            }
-          } else if (msg.type === 'formatted_update') {
-            // Never clobber newer manual keystrokes or non-empty text with empty payload
             if (
               typeof msg.formattedText === 'string' &&
-              msg.formattedText.trim() &&
-              editRevisionRef.current <= wsSyncedRevisionRef.current
+              (msg.formattedText.trim() || !formattedTextRef.current.trim())
             ) {
               formattedTextRef.current = msg.formattedText;
               setFormattedText(msg.formattedText);
-              savedRevisionRef.current = editRevisionRef.current;
-              persistLocalDraft(false, activeProjIdRef.current);
-              setSaveStatus('saved');
             }
-            if (
-              typeof msg.scriptFormatType === 'string' &&
-              editRevisionRef.current <= wsSyncedRevisionRef.current
-            ) {
+            if (typeof msg.scriptFormatType === 'string') {
               setScriptFormatType(msg.scriptFormatType as ScriptFormatType);
             }
-          } else if (msg.type === 'corrections') {
-            const incoming = msg.corrections as CorrectionItem[];
-            if (Array.isArray(incoming) && incoming.length > 0) {
-              setCorrectionsList((prev) => {
-                const seen = new Set(prev.map((c) => c.id));
-                const merged = [...prev];
-                for (const item of incoming) {
-                  if (!seen.has(item.id)) merged.push(item);
-                }
-                return merged;
-              });
+            if (typeof msg.detectedLanguage === 'string') {
+              setDetectedLanguage(msg.detectedLanguage);
             }
-          } else if (msg.type === 'ai_notice') {
-            if (typeof msg.message === 'string' && msg.message.trim()) {
-              setQuotaNotice(msg.message);
+            if (typeof msg.wordCount === 'number') {
+              setWordCount(msg.wordCount);
             }
-          } else if (msg.type === 'upstream_error' || msg.type === 'upstream_closed') {
-            wsAuthenticatedRef.current = false;
-            if (shouldKeepAliveRef.current && !isPausedRef.current) {
-              ws.close();
-            }
-          } else if (msg.type === 'error') {
-            wsAuthenticatedRef.current = false;
-            const errCode = typeof msg.code === 'string' ? msg.code : '';
-            const message =
-              (msg.message as string) || 'Live transcription error occurred.';
+            savedRevisionRef.current = editRevisionRef.current;
+            wsSyncedRevisionRef.current = editRevisionRef.current;
+            persistLocalDraft(false, activeProjIdRef.current);
+            setSaveStatus('saved');
 
-            // If cached token expired, force-refresh Firebase ID token once and retry seamlessly
-            if (errCode === 'AUTH_EXPIRED' && !forceRefreshToken && !settled) {
-              retryingFreshToken = true;
-              settled = true;
-              try {
-                ws.close();
-              } catch {
-                // Ignore
-              }
-              openWebSocketSession(true).then(resolve, reject);
-              return;
-            }
-
-            const category: DictationErrorCategory =
-              errCode === 'AUTH_REQUIRED' || errCode === 'AUTH_EXPIRED'
-                ? 'auth'
-                : errCode === 'AI_UNCONFIGURED' || errCode === 'UPSTREAM_CONNECT_FAILED'
-                  ? 'ai'
-                  : errCode === 'NETWORK_ERROR'
-                    ? 'network'
-                    : 'stream';
-
-            if (category === 'auth') {
-              shouldKeepAliveRef.current = false;
-            }
-            setErrorCategory(category);
-            setErrorMsg(message);
-            if (!settled) {
-              settled = true;
-              reject(new Error(message));
+            if (activeTranscriptIdRef.current) {
+              const basis =
+                formattedTextRef.current ||
+                finalTextRef.current ||
+                originalTextRef.current;
+              void updateTranscript(activeTranscriptIdRef.current, {
+                originalText: originalTextRef.current,
+                finalText: finalTextRef.current,
+                formattedText: formattedTextRef.current,
+                scriptFormatType:
+                  (msg.scriptFormatType as ScriptFormatType) ||
+                  scriptFormatTypeRef.current,
+                detectedLanguage:
+                  typeof msg.detectedLanguage === 'string'
+                    ? msg.detectedLanguage
+                    : detectTextLanguage(basis),
+                wordCount:
+                  typeof msg.wordCount === 'number'
+                    ? msg.wordCount
+                    : countWords(basis),
+                segmentsJson: buildParagraphSegments(basis),
+              }).catch(() => undefined);
             }
           }
-        };
+        } else if (msg.type === 'formatted_update') {
+          if (
+            typeof msg.formattedText === 'string' &&
+            msg.formattedText.trim() &&
+            editRevisionRef.current <= wsSyncedRevisionRef.current
+          ) {
+            formattedTextRef.current = msg.formattedText;
+            setFormattedText(msg.formattedText);
+            savedRevisionRef.current = editRevisionRef.current;
+            persistLocalDraft(false, activeProjIdRef.current);
+            setSaveStatus('saved');
 
-        ws.onerror = () => {
+            if (activeTranscriptIdRef.current) {
+              void updateTranscript(activeTranscriptIdRef.current, {
+                formattedText: msg.formattedText,
+                scriptFormatType:
+                  typeof msg.scriptFormatType === 'string'
+                    ? (msg.scriptFormatType as ScriptFormatType)
+                    : scriptFormatTypeRef.current,
+              }).catch(() => undefined);
+            }
+          }
+          if (
+            typeof msg.scriptFormatType === 'string' &&
+            editRevisionRef.current <= wsSyncedRevisionRef.current
+          ) {
+            setScriptFormatType(msg.scriptFormatType as ScriptFormatType);
+          }
+        } else if (msg.type === 'corrections') {
+          const incoming = msg.corrections as Array<{
+            category: CorrectionItem['category'];
+            originalSnippet: string;
+            suggestedSnippet: string;
+            reason: string;
+            isUncertain: boolean;
+          }>;
+          if (
+            Array.isArray(incoming) &&
+            incoming.length > 0 &&
+            activeProjIdRef.current &&
+            activeTranscriptIdRef.current
+          ) {
+            void replaceCorrectionsForTranscript(
+              activeProjIdRef.current,
+              activeTranscriptIdRef.current,
+              incoming,
+              { appendOnly: true }
+            )
+              .then((saved) => {
+                setCorrectionsList(saved);
+              })
+              .catch(() => undefined);
+          }
+        } else if (msg.type === 'ai_notice') {
+          if (typeof msg.message === 'string' && msg.message.trim()) {
+            setQuotaNotice(msg.message);
+          }
+        } else if (
+          msg.type === 'upstream_error' ||
+          msg.type === 'upstream_closed'
+        ) {
           wsAuthenticatedRef.current = false;
-          if (retryingFreshToken) return;
+          if (shouldKeepAliveRef.current && !isPausedRef.current) {
+            ws.close();
+          }
+        } else if (msg.type === 'error') {
+          wsAuthenticatedRef.current = false;
+          const errCode = typeof msg.code === 'string' ? msg.code : '';
+          const message =
+            (msg.message as string) || 'Live transcription error occurred.';
+
+          const category: DictationErrorCategory =
+            errCode === 'AI_UNCONFIGURED' || errCode === 'UPSTREAM_CONNECT_FAILED'
+              ? 'ai'
+              : errCode === 'NETWORK_ERROR'
+                ? 'network'
+                : 'stream';
+
+          setErrorCategory(category);
+          setErrorMsg(message);
           if (!settled) {
             settled = true;
+            reject(new Error(message));
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        wsAuthenticatedRef.current = false;
+        if (!settled) {
+          settled = true;
+          setErrorCategory('network');
+          reject(
+            new Error(
+              'Unable to reach the live dictation service. Check your internet connection and try again.'
+            )
+          );
+        }
+      };
+
+      ws.onclose = () => {
+        wsAuthenticatedRef.current = false;
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+
+        if (!settled) {
+          settled = true;
+          setErrorCategory('network');
+          reject(
+            new Error(
+              'Live dictation connection closed before starting. Please try again.'
+            )
+          );
+          return;
+        }
+
+        if (shouldKeepAliveRef.current && !isPausedRef.current) {
+          if (reconnectAttemptsRef.current >= 5) {
+            shouldKeepAliveRef.current = false;
             setErrorCategory('network');
-            reject(
-              new Error(
-                'Unable to reach the live dictation service. Check your internet connection and try again.'
-              )
+            setErrorMsg(
+              'Network connection lost after multiple reconnection attempts. Check your internet and click Start to continue.'
             );
-          }
-        };
-
-        ws.onclose = (ev) => {
-          wsAuthenticatedRef.current = false;
-          if (wsRef.current === ws) {
-            wsRef.current = null;
-          }
-          if (retryingFreshToken) return;
-
-          if (!settled) {
-            settled = true;
-            if (ev.code === 4001) {
-              shouldKeepAliveRef.current = false;
-              setErrorCategory('auth');
-              reject(
-                new Error(
-                  'Authentication required. Please sign in to start live dictation.'
-                )
-              );
-            } else {
-              setErrorCategory('network');
-              reject(
-                new Error(
-                  'Live dictation connection closed before starting. Please try again.'
-                )
-              );
-            }
+            updateStatus('error');
             return;
           }
-
-          if (shouldKeepAliveRef.current && !isPausedRef.current) {
-            if (reconnectAttemptsRef.current >= 5) {
-              shouldKeepAliveRef.current = false;
-              setErrorCategory('network');
-              setErrorMsg(
-                'Network connection lost after multiple reconnection attempts. Check your internet and click Start to continue.'
-              );
-              updateStatus('error');
-              return;
+          updateStatus('reconnecting');
+          const attempt = reconnectAttemptsRef.current;
+          const delay = Math.min(8000, 1000 * Math.pow(2, attempt));
+          reconnectAttemptsRef.current = attempt + 1;
+          reconnectTimerRef.current = window.setTimeout(() => {
+            if (shouldKeepAliveRef.current && !isPausedRef.current) {
+              openWebSocketSession().catch((err) => {
+                setErrorMsg(
+                  err instanceof Error
+                    ? err.message
+                    : 'Reconnection attempt failed.'
+                );
+              });
             }
-            updateStatus('reconnecting');
-            const attempt = reconnectAttemptsRef.current;
-            const delay = Math.min(8000, 1000 * Math.pow(2, attempt));
-            reconnectAttemptsRef.current = attempt + 1;
-            reconnectTimerRef.current = window.setTimeout(() => {
-              if (shouldKeepAliveRef.current && !isPausedRef.current) {
-                openWebSocketSession().catch((err) => {
-                  setErrorMsg(
-                    err instanceof Error
-                      ? err.message
-                      : 'Reconnection attempt failed.'
-                  );
-                });
-              }
-            }, delay);
-          }
-        };
-      });
-    },
-    [
-      languageMode,
-      onProjectCreated,
-      persistLocalDraft,
-      platformFormat,
-      projectId,
-      titleDraft,
-      user?.uid,
-    ]
-  );
+          }, delay);
+        }
+      };
+    });
+  }, [onProjectCreated, persistLocalDraft, projectId]);
 
   const startAudioCapture = useCallback(async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1016,7 +1025,6 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       refresh?: boolean;
       keepalive?: boolean;
     }): Promise<string | null> => {
-      // Serialize concurrent saves so two keystrokes never create duplicate script rows
       if (inFlightSaveRef.current) {
         await inFlightSaveRef.current.catch(() => null);
       }
@@ -1051,28 +1059,19 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
           let savedProjId = snapshotProjId;
 
           if (!snapshotProjId || !snapshotTranscriptId) {
-            const res = await apiFetch('/api/manual-script', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              keepalive: Boolean(options?.keepalive),
-              body: JSON.stringify({
-                projectId: snapshotProjId || undefined,
-                title: snapshotTitle.trim() || undefined,
-                languageMode: snapshotLang,
-                platformFormat: snapshotPlatform,
-                text: snapshotFinal || snapshotFormatted,
-                formattedText: snapshotFormatted || snapshotFinal,
-              }),
+            const data = await saveManualScript({
+              projectId: snapshotProjId || undefined,
+              title: snapshotTitle.trim() || undefined,
+              languageMode: snapshotLang,
+              platformFormat: snapshotPlatform,
+              text: snapshotFinal || snapshotFormatted,
+              formattedText: snapshotFormatted || snapshotFinal,
             });
-            const data = await parseJsonResponse<{
-              projectId: string;
-              transcript?: { id?: string };
-            }>(res, 'Failed to save script text.');
 
-            savedProjId = data.projectId as string;
+            savedProjId = data.projectId;
             if (savedProjId && savedProjId !== snapshotProjId) {
               removeLocalScriptDraft(
-                buildScriptDraftKey('studio', user?.uid, null)
+                buildScriptDraftKey('studio', 'local', null)
               );
             }
             lastSyncedProjectIdRef.current = savedProjId;
@@ -1093,13 +1092,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                     formattedText: snapshotFormatted,
                     finalText: snapshotFormatted || snapshotFinal,
                   };
-            const res = await apiFetch(`/api/transcripts/${snapshotTranscriptId}`, {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              keepalive: Boolean(options?.keepalive),
-              body: JSON.stringify(payload),
-            });
-            await parseJsonResponse(res, 'Failed to save edits.');
+            await updateTranscript(snapshotTranscriptId, payload);
           }
 
           if (snapshotRevision > savedRevisionRef.current) {
@@ -1145,14 +1138,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       inFlightSaveRef.current = promise;
       return promise;
     },
-    [
-      apiFetch,
-      onProjectCreated,
-      onRefresh,
-      persistLocalDraft,
-      projectId,
-      user?.uid,
-    ]
+    [onProjectCreated, onRefresh, persistLocalDraft, projectId]
   );
 
   const scheduleDebouncedAutoSave = useCallback(() => {
@@ -1216,7 +1202,6 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       );
       if (
         useKeepalive &&
-        user &&
         (activeProjIdRef.current || hasTextToSave)
       ) {
         void saveManualDraftToDb({
@@ -1226,7 +1211,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         });
       }
     },
-    [persistLocalDraft, saveManualDraftToDb, user]
+    [persistLocalDraft, saveManualDraftToDb]
   );
 
   // Automatic exponential-backoff retry when a background save fails
@@ -1351,7 +1336,6 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         setErrorCategory((prev) => {
           if (prev) return prev;
           const lower = message.toLowerCase();
-          if (lower.includes('auth') || lower.includes('sign in')) return 'auth';
           if (
             lower.includes('offline') ||
             lower.includes('network') ||
@@ -1463,7 +1447,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     }
     updateStatus('idle');
 
-    // Persist original voice WAV to server storage in background
+    // Persist original voice WAV to local browser IndexedDB in background
     if (
       wavBlob &&
       activeProjIdRef.current &&
@@ -1473,23 +1457,24 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         const cleanTitle =
           titleDraft.trim() || initialTitle || 'Live Voice Dictation';
         const wavFilename = buildAudioDownloadFilename(cleanTitle, 'audio/wav');
-        const formData = new FormData();
-        formData.append('audio', wavBlob, wavFilename);
-        formData.append('sourceType', 'microphone');
-        formData.append('projectId', activeProjIdRef.current);
-        formData.append('title', cleanTitle);
-        formData.append('durationSeconds', String(elapsedSecondsRef.current));
-        await apiFetch('/api/recordings', {
-          method: 'POST',
-          body: formData,
+        await saveRecordingLocal({
+          blob: wavBlob,
+          title: cleanTitle,
+          sourceType: 'microphone',
+          mimeType: 'audio/wav',
+          durationSeconds: elapsedSecondsRef.current,
+          originalFilename: wavFilename,
+          languageMode: languageModeRef.current,
+          platformFormat: platformFormatRef.current,
+          projectId: activeProjIdRef.current,
         });
       } catch (uploadErr) {
-        console.warn('Unable to save voice backup to server:', uploadErr);
+        console.warn('Unable to save voice backup locally:', uploadErr);
       }
     }
 
     await onRefresh();
-  }, [apiFetch, initialTitle, onRefresh, stopAudioPipeline, stopTimers, titleDraft]);
+  }, [initialTitle, onRefresh, stopAudioPipeline, stopTimers, titleDraft]);
 
   const handleToggleVoiceTyping = async () => {
     if (voiceTypingEnabled) {
@@ -1575,37 +1560,56 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   // Proofreading & editing actions
   const handleRunManualProofread = async () => {
     let targetProjId = activeProjIdRef.current;
-    if (editRevisionRef.current > savedRevisionRef.current || !targetProjId) {
+    if (
+      editRevisionRef.current > savedRevisionRef.current ||
+      !targetProjId ||
+      !activeTranscriptIdRef.current
+    ) {
       targetProjId = await saveManualDraftToDb({ refresh: false });
     }
-    if (!targetProjId) return;
+    const targetTranscriptId = activeTranscriptIdRef.current;
+    if (!targetProjId || !targetTranscriptId) return;
+
+    const basisText = (
+      originalTextRef.current ||
+      finalTextRef.current ||
+      formattedTextRef.current
+    ).trim();
+    if (!basisText) return;
 
     setIsProofreading(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/projects/${targetProjId}/proofread`, {
+      const res = await fetch('/api/ai/proofread', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: basisText,
+          languageHint: detectedLanguage,
+          mode: 'full',
+        }),
       });
       const data = await parseJsonResponse<{
-        corrections?: CorrectionItem[];
-        transcript?: TranscriptItem;
+        corrections?: Array<{
+          category: CorrectionItem['category'];
+          originalSnippet: string;
+          suggestedSnippet: string;
+          reason: string;
+          isUncertain: boolean;
+        }>;
       }>(res, 'Proofreading failed.');
-      setCorrectionsList(data.corrections || []);
-      if (data.transcript) {
-        finalTextRef.current = data.transcript.finalText;
-        setFinalText(data.transcript.finalText);
-        if (typeof data.transcript.formattedText === 'string') {
-          formattedTextRef.current = data.transcript.formattedText;
-          setFormattedText(data.transcript.formattedText);
-        }
-        if (data.transcript.scriptFormatType) {
-          setScriptFormatType(data.transcript.scriptFormatType);
-        }
-        editRevisionRef.current += 1;
-        savedRevisionRef.current = editRevisionRef.current;
-        persistLocalDraft(false, targetProjId);
-        setSaveStatus('saved');
-      }
+
+      const savedCorrections = await replaceCorrectionsForTranscript(
+        targetProjId,
+        targetTranscriptId,
+        data.corrections || [],
+        { appendOnly: false }
+      );
+      setCorrectionsList(savedCorrections);
+      editRevisionRef.current += 1;
+      savedRevisionRef.current = editRevisionRef.current;
+      persistLocalDraft(false, targetProjId);
+      setSaveStatus('saved');
       await onRefresh();
     } catch (err: unknown) {
       setErrorMsg(
@@ -1635,38 +1639,50 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     }
 
     let targetProjId = activeProjIdRef.current;
-    if (editRevisionRef.current > savedRevisionRef.current || !targetProjId) {
+    if (
+      editRevisionRef.current > savedRevisionRef.current ||
+      !targetProjId ||
+      !activeTranscriptIdRef.current
+    ) {
       targetProjId = await saveManualDraftToDb({ refresh: false });
     }
-    if (!targetProjId) return;
+    const targetTranscriptId = activeTranscriptIdRef.current;
+    if (!targetProjId || !targetTranscriptId) return;
 
     setIsFormatting(true);
     try {
-      const res = await apiFetch(`/api/projects/${targetProjId}/format`, {
+      const res = await fetch('/api/ai/format', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: formattedTextRef.current || finalTextRef.current,
-          title: titleDraftRef.current.trim() || undefined,
+          languageMode: languageModeRef.current,
+          platformFormat: platformFormatRef.current,
+          mode: 'full',
         }),
       });
       const data = await parseJsonResponse<{
-        transcript?: TranscriptItem;
-        detectedFormat?: string;
+        formattedText?: string;
+        detectedFormat?: ScriptFormatType;
       }>(res, 'Script formatting failed.');
-      if (data.transcript) {
-        const nextFormatted =
-          data.transcript.formattedText || data.transcript.finalText || '';
-        const nextFinal = data.transcript.finalText || nextFormatted;
-        formattedTextRef.current = nextFormatted;
-        finalTextRef.current = nextFinal;
-        setFormattedText(nextFormatted);
-        setFinalText(nextFinal);
-        setWordCount(countEditorWords(nextFormatted));
-        if (data.transcript.scriptFormatType) {
-          setScriptFormatType(data.transcript.scriptFormatType);
-        }
-      }
+
+      const nextFormatted =
+        data.formattedText || formattedTextRef.current || finalTextRef.current;
+      const nextFinal = finalTextRef.current || nextFormatted;
+      const nextFormatType = data.detectedFormat || 'narration';
+
+      await updateTranscript(targetTranscriptId, {
+        formattedText: nextFormatted,
+        finalText: nextFinal,
+        scriptFormatType: nextFormatType,
+      });
+
+      formattedTextRef.current = nextFormatted;
+      finalTextRef.current = nextFinal;
+      setFormattedText(nextFormatted);
+      setFinalText(nextFinal);
+      setWordCount(countEditorWords(nextFormatted));
+      setScriptFormatType(nextFormatType);
       editRevisionRef.current += 1;
       savedRevisionRef.current = editRevisionRef.current;
       wsSyncedRevisionRef.current = editRevisionRef.current;
@@ -1677,8 +1693,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         `Script formatted professionally${
           data.detectedFormat
             ? ` (${
-                FORMAT_TYPE_LABELS[data.detectedFormat as ScriptFormatType] ||
-                data.detectedFormat
+                FORMAT_TYPE_LABELS[data.detectedFormat] || data.detectedFormat
               })`
             : ''
         } and saved.`
@@ -1702,18 +1717,8 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     setBusyCorrectionId(correctionId);
     setErrorMsg(null);
     try {
-      const res = await apiFetch(`/api/corrections/${correctionId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: decision }),
-      });
-      const data = await parseJsonResponse<{
-        corrections?: CorrectionItem[];
-        transcript?: TranscriptItem;
-      }>(res, 'Unable to update correction.');
-      if (Array.isArray(data.corrections)) {
-        setCorrectionsList(data.corrections);
-      }
+      const data = await decideCorrection(correctionId, decision);
+      setCorrectionsList(data.corrections);
       if (data.transcript?.finalText !== undefined) {
         finalTextRef.current = data.transcript.finalText;
         setFinalText(data.transcript.finalText);
@@ -1742,21 +1747,8 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     setBusyCorrectionId('bulk');
     setErrorMsg(null);
     try {
-      const res = await apiFetch(
-        `/api/projects/${activeProjId}/corrections/bulk`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action }),
-        }
-      );
-      const data = await parseJsonResponse<{
-        corrections?: CorrectionItem[];
-        transcript?: TranscriptItem;
-      }>(res, 'Bulk action failed.');
-      if (Array.isArray(data.corrections)) {
-        setCorrectionsList(data.corrections);
-      }
+      const data = await bulkCorrectionsAction(activeProjId, action);
+      setCorrectionsList(data.corrections);
       if (data.transcript?.finalText !== undefined) {
         finalTextRef.current = data.transcript.finalText;
         setFinalText(data.transcript.finalText);
@@ -1840,7 +1832,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       ? recordings.find((r) => r.id === transcript.recordingId)
       : undefined) || recordings[0];
 
-  // Preload server-saved audio in background so mobile & Safari downloads fire synchronously on tap
+  // Preload local-saved audio in background so mobile & Safari downloads fire synchronously on tap
   useEffect(() => {
     if (
       !linkedRecording ||
@@ -1854,21 +1846,10 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        const res = await apiFetch(
-          `/api/recordings/${linkedRecording.id}/audio?download=1`
-        );
-        if (!res.ok || cancelled) return;
-        const headerMime = (res.headers.get('content-type') || '').toLowerCase();
-        if (
-          headerMime.startsWith('text/') ||
-          headerMime.includes('application/json')
-        ) {
-          return;
-        }
-        const arrayBuffer = await res.arrayBuffer();
-        if (cancelled || arrayBuffer.byteLength === 0) return;
+        const stored = await getRecordingWithBlob(linkedRecording.id);
+        if (!stored?.blob || cancelled) return;
         const mime = resolveAudioMimeType(
-          linkedRecording.mimeType || headerMime,
+          linkedRecording.mimeType || stored.blob.type,
           linkedRecording.originalFilename
         );
         const filename = buildAudioDownloadFilename(
@@ -1878,7 +1859,10 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         );
         preloadedRecordingRef.current = {
           id: linkedRecording.id,
-          blob: new Blob([arrayBuffer], { type: mime }),
+          blob:
+            stored.blob.type === mime
+              ? stored.blob
+              : new Blob([stored.blob], { type: mime }),
           filename,
         };
       } catch {
@@ -1889,7 +1873,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiFetch, initialTitle, linkedRecording, recordedVoiceBlob, titleDraft]);
+  }, [initialTitle, linkedRecording, recordedVoiceBlob, titleDraft]);
 
   const hasGeneratedText = Boolean(
     (originalText || finalText || formattedText).trim()
@@ -1948,38 +1932,19 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
     setIsDownloadingVoice(true);
     try {
-      const res = await apiFetch(
-        `/api/recordings/${linkedRecording.id}/audio?download=1`
-      );
-      const headerMime = (res.headers.get('content-type') || '').toLowerCase();
-      if (!res.ok) {
-        let serverError = 'Unable to download recorded audio file.';
-        if (headerMime.includes('application/json')) {
-          const errJson = await res.json().catch(() => null);
-          if (errJson?.error) serverError = errJson.error;
-        }
-        throw new Error(serverError);
-      }
-
-      if (
-        headerMime.startsWith('text/') ||
-        headerMime.includes('application/json')
-      ) {
-        throw new Error(
-          'Original recorded voice audio is unavailable in playable audio format.'
-        );
-      }
-
-      const arrayBuffer = await res.arrayBuffer();
-      if (arrayBuffer.byteLength === 0) {
-        throw new Error('Recorded audio file is empty.');
+      const stored = await getRecordingWithBlob(linkedRecording.id);
+      if (!stored?.blob || stored.blob.size === 0) {
+        throw new Error('Recorded audio file is unavailable in local storage.');
       }
 
       const resolvedMime = resolveAudioMimeType(
-        linkedRecording.mimeType || headerMime,
+        linkedRecording.mimeType || stored.blob.type,
         linkedRecording.originalFilename
       );
-      const audioBlob = new Blob([arrayBuffer], { type: resolvedMime });
+      const audioBlob =
+        stored.blob.type === resolvedMime
+          ? stored.blob
+          : new Blob([stored.blob], { type: resolvedMime });
       const filename = buildAudioDownloadFilename(
         linkedRecording.title || titleDraft.trim() || initialTitle,
         resolvedMime,
@@ -2090,15 +2055,13 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                   )}
                   {status === 'error' && (
                     <span>
-                      {errorCategory === 'auth'
-                        ? 'Authentication Required'
-                        : errorCategory === 'network'
-                          ? 'Network Connection Error'
-                          : errorCategory === 'microphone'
-                            ? 'Microphone Access Unavailable'
-                            : errorCategory === 'ai'
-                              ? 'Transcription Service Unavailable'
-                              : 'Dictation Interrupted'}
+                      {errorCategory === 'network'
+                        ? 'Network Connection Error'
+                        : errorCategory === 'microphone'
+                          ? 'Microphone Access Unavailable'
+                          : errorCategory === 'ai'
+                            ? 'Transcription Service Unavailable'
+                            : 'Dictation Interrupted'}
                     </span>
                   )}
                 </div>
@@ -2298,15 +2261,6 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
             >
               <span>{errorMsg}</span>
               <div className="flex items-center gap-2">
-                {errorCategory === 'auth' && (
-                  <button
-                    type="button"
-                    onClick={signInWithGoogle}
-                    className="rounded-md bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 whitespace-nowrap shrink-0"
-                  >
-                    Sign In Again
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => setErrorMsg(null)}

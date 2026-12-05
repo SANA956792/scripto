@@ -67,8 +67,12 @@ if (!self.define) {
     });
   };
 }
-define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
+define(['./workbox-bcb628bb'], (function (workbox) { 'use strict';
 
+  importScripts("/push-sw.js");
+  workbox.setCacheNameDetails({
+    prefix: "scripto-pwa-v2"
+  });
   self.skipWaiting();
   workbox.clientsClaim();
   /**
@@ -78,12 +82,12 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "/index.html",
-    "revision": "0.656p0huiqd"
+    "revision": "0.5b5fcuqerpg"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {
     allowlist: [/^\/$/],
-    denylist: [/^\/api\//]
+    denylist: [/^\/api\//, /^\/ws\//, /^\/manifest\.webmanifest$/]
   }));
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.CacheFirst({
     "cacheName": "google-fonts-cache",
