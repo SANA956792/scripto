@@ -11,6 +11,7 @@ import {
   Download,
   FileText,
   Keyboard,
+  Languages,
   Loader2,
   Mic,
   MicOff,
@@ -53,13 +54,28 @@ import {
   float32ToInt16,
   resolveAudioMimeType,
 } from '../utils/audioWav';
-import { parseJsonResponse } from '../utils/httpResponse';
+import { HttpApiError, parseJsonResponse } from '../utils/httpResponse';
+import {
+  computeQuotaBackoffSeconds,
+  countQueuedPcmSamples,
+  estimatePcmSeconds,
+  formatQuotaCooldownMessage,
+  LIVE_AUDIO_SAMPLE_RATE,
+  LIVE_MAX_AUTO_QUOTA_RETRIES,
+  LIVE_MIN_REQUEST_INTERVAL_MS,
+  shouldFlushLiveAudioBatch,
+  takeCoalescedPcmBatch,
+} from '../utils/liveTranscriptionQueue';
 import {
   buildScriptDraftKey,
   readLocalScriptDraft,
   removeLocalScriptDraft,
   writeLocalScriptDraft,
 } from '../utils/scriptDraftStorage';
+import {
+  fallbackManglishToMalayalam,
+  hasLikelyManglish,
+} from '../utils/manglishTransliterator';
 import { appendLiveParagraphChunk, countWords } from '../utils/scriptFormatter';
 
 interface LiveDictationPanelProps {
@@ -324,9 +340,20 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     null
   );
   const [quotaNotice, setQuotaNotice] = useState<string | null>(null);
+  const [quotaCountdownSeconds, setQuotaCountdownSeconds] = useState<number>(0);
+  const [pendingAudioSeconds, setPendingAudioSeconds] = useState<number>(0);
+  const [quotaRetriesExhausted, setQuotaRetriesExhausted] = useState<boolean>(false);
+  const [isFlushingPendingAudio, setIsFlushingPendingAudio] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorCategory, setErrorCategory] =
     useState<DictationErrorCategory | null>(null);
+  const [autoManglishEnabled, setAutoManglishEnabled] = useState(true);
+  const [isTransliterating, setIsTransliterating] = useState(false);
+  const [undoManglishSnapshot, setUndoManglishSnapshot] = useState<{
+    tab: 'formatted' | 'corrected';
+    previous: string;
+    converted: string;
+  } | null>(null);
 
   // Refs for audio callbacks, serialized auto-save & reconnection (avoid stale closures)
   const wsRef = useRef<WebSocket | null>(null);
@@ -339,11 +366,19 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   const httpHasSpeechRef = useRef(false);
   const httpLastSpeechAtRef = useRef(0);
   const httpFirstSpeechAtRef = useRef(0);
-  const httpUploadChainRef = useRef<Promise<void>>(Promise.resolve());
+  const httpPendingBatchesRef = useRef<Int16Array[][]>([]);
+  const httpQueueWorkerRef = useRef<Promise<void> | null>(null);
+  const httpLastTranscribeAttemptAtRef = useRef(0);
+  const httpCooldownUntilRef = useRef(0);
+  const httpQuotaRetryCountRef = useRef(0);
+  const httpQuotaExhaustedRef = useRef(false);
+  const httpQuotaTimerRef = useRef<number | null>(null);
+  const httpCountdownIntervalRef = useRef<number | null>(null);
   const httpSentenceBufferRef = useRef('');
   const httpLastChunkAtRef = useRef(0);
   const httpLastFormatWordCountRef = useRef(0);
   const httpLastFormatAtRef = useRef(0);
+  const httpLastProofreadAtRef = useRef(0);
   const httpAiQuotaPausedUntilRef = useRef(0);
   const statusRef = useRef<DictationStatus>('idle');
   const isPausedRef = useRef(false);
@@ -377,6 +412,10 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
   const isTextareaFocusedRef = useRef(false);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const correctedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const autoManglishEnabledRef = useRef(true);
+  const manglishTimerRef = useRef<number | null>(null);
+  const lastSkippedManglishRef = useRef<string>('');
   const reconnectAttemptsRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const timerIntervalRef = useRef<number | null>(null);
@@ -419,6 +458,10 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   useEffect(() => {
     correctionsListRef.current = correctionsList;
   }, [correctionsList]);
+
+  useEffect(() => {
+    autoManglishEnabledRef.current = autoManglishEnabled;
+  }, [autoManglishEnabled]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -467,6 +510,15 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     if (isProjectSwitch) {
       lastSyncedProjectIdRef.current = nextProjId;
       recordedPcmChunksRef.current = [];
+      httpPendingBatchesRef.current = [];
+      httpCooldownUntilRef.current = 0;
+      httpQuotaRetryCountRef.current = 0;
+      httpQuotaExhaustedRef.current = false;
+      clearHttpQuotaTimers();
+      setPendingAudioSeconds(0);
+      setQuotaCountdownSeconds(0);
+      setQuotaRetriesExhausted(false);
+      setQuotaNotice(null);
       setRecordedVoiceBlob(null);
       setDownloadFallback(null);
       setVoiceDownloadError(null);
@@ -479,6 +531,12 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       editRevisionRef.current = 0;
       savedRevisionRef.current = 0;
       wsSyncedRevisionRef.current = 0;
+      lastSkippedManglishRef.current = '';
+      setUndoManglishSnapshot(null);
+      if (manglishTimerRef.current) {
+        window.clearTimeout(manglishTimerRef.current);
+        manglishTimerRef.current = null;
+      }
       if (typeof window !== 'undefined') {
         const savedAlign = window.localStorage.getItem(
           `vs_align_${nextProjId || 'default'}`
@@ -718,8 +776,16 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         }).catch(() => undefined);
       }
 
-      // Trigger non-blocking sentence proofreading & periodic formatting in serverless mode
-      if (Date.now() < httpAiQuotaPausedUntilRef.current) return;
+      // Trigger non-blocking sentence proofreading & periodic formatting conservatively in HTTP mode
+      // so background helpers never compete with live transcription quota.
+      if (
+        Date.now() < httpAiQuotaPausedUntilRef.current ||
+        Date.now() < httpCooldownUntilRef.current ||
+        httpPendingBatchesRef.current.length > 0
+      ) {
+        return;
+      }
+
       httpSentenceBufferRef.current = appendSpokenTextLocal(
         httpSentenceBufferRef.current,
         cleaned
@@ -729,7 +795,11 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         httpSentenceBufferRef.current
       );
 
-      if ((hasSentenceEnd && bufferWords >= 8) || bufferWords >= 24) {
+      if (
+        ((hasSentenceEnd && bufferWords >= 12) || bufferWords >= 32) &&
+        now - httpLastProofreadAtRef.current >= 30_000
+      ) {
+        httpLastProofreadAtRef.current = now;
         const chunkToProofread = httpSentenceBufferRef.current;
         httpSentenceBufferRef.current = '';
         void fetch('/api/ai/proofread', {
@@ -743,7 +813,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         })
           .then(async (res) => {
             if (res.status === 429) {
-              httpAiQuotaPausedUntilRef.current = Date.now() + 2 * 60 * 1000;
+              httpAiQuotaPausedUntilRef.current = Date.now() + 3 * 60 * 1000;
               return;
             }
             if (!res.ok) return;
@@ -776,9 +846,9 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
       const wordsSinceFormat = nextWords - httpLastFormatWordCountRef.current;
       if (
-        nextWords >= 12 &&
-        wordsSinceFormat >= 28 &&
-        now - httpLastFormatAtRef.current >= 14_000 &&
+        nextWords >= 20 &&
+        wordsSinceFormat >= 45 &&
+        now - httpLastFormatAtRef.current >= 60_000 &&
         editRevisionRef.current <= wsSyncedRevisionRef.current
       ) {
         httpLastFormatWordCountRef.current = nextWords;
@@ -797,7 +867,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         })
           .then(async (res) => {
             if (res.status === 429) {
-              httpAiQuotaPausedUntilRef.current = Date.now() + 2 * 60 * 1000;
+              httpAiQuotaPausedUntilRef.current = Date.now() + 3 * 60 * 1000;
               return;
             }
             if (!res.ok) return;
@@ -830,14 +900,314 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     [persistLocalDraft]
   );
 
+  const clearHttpQuotaTimers = useCallback(() => {
+    if (httpQuotaTimerRef.current) {
+      window.clearTimeout(httpQuotaTimerRef.current);
+      httpQuotaTimerRef.current = null;
+    }
+    if (httpCountdownIntervalRef.current) {
+      window.clearInterval(httpCountdownIntervalRef.current);
+      httpCountdownIntervalRef.current = null;
+    }
+  }, []);
+
+  const syncPendingAudioState = useCallback((extraSamples = 0) => {
+    const total =
+      countQueuedPcmSamples(httpPendingBatchesRef.current) + extraSamples;
+    setPendingAudioSeconds(total > 0 ? estimatePcmSeconds(total) : 0);
+    return total;
+  }, []);
+
+  const processHttpAudioQueueRef = useRef<
+    ((opts?: { manualOverride?: boolean; allowImmediateIfReady?: boolean }) => Promise<void>) | null
+  >(null);
+
+  const scheduleHttpQueueWakeup = useCallback(
+    (delayMs: number, options?: { isQuotaBackoff?: boolean; bufferedSamples?: number }) => {
+      clearHttpQuotaTimers();
+      const safeDelayMs = Math.max(500, delayMs);
+      const targetAt = Date.now() + safeDelayMs;
+
+      if (options?.isQuotaBackoff) {
+        const updateCountdown = () => {
+          const leftSec = Math.max(0, Math.ceil((targetAt - Date.now()) / 1000));
+          setQuotaCountdownSeconds(leftSec);
+          const bufferedSec = estimatePcmSeconds(
+            options.bufferedSamples ??
+              countQueuedPcmSamples(httpPendingBatchesRef.current)
+          );
+          setQuotaNotice(
+            formatQuotaCooldownMessage({
+              countdownSeconds: leftSec,
+              bufferedSeconds: bufferedSec,
+              retriesExhausted: false,
+            })
+          );
+          if (leftSec <= 0 && httpCountdownIntervalRef.current) {
+            window.clearInterval(httpCountdownIntervalRef.current);
+            httpCountdownIntervalRef.current = null;
+          }
+        };
+        updateCountdown();
+        httpCountdownIntervalRef.current = window.setInterval(
+          updateCountdown,
+          1000
+        );
+      }
+
+      httpQuotaTimerRef.current = window.setTimeout(() => {
+        httpQuotaTimerRef.current = null;
+        if (httpCountdownIntervalRef.current) {
+          window.clearInterval(httpCountdownIntervalRef.current);
+          httpCountdownIntervalRef.current = null;
+        }
+        setQuotaCountdownSeconds(0);
+        void processHttpAudioQueueRef.current?.({
+          allowImmediateIfReady: true,
+        });
+      }, safeDelayMs);
+    },
+    [clearHttpQuotaTimers]
+  );
+
+  const processHttpAudioQueue = useCallback(
+    async (options?: {
+      manualOverride?: boolean;
+      allowImmediateIfReady?: boolean;
+    }): Promise<void> => {
+      if (httpQueueWorkerRef.current) {
+        return httpQueueWorkerRef.current;
+      }
+
+      const run = async () => {
+        if (options?.manualOverride) {
+          httpCooldownUntilRef.current = 0;
+          httpQuotaRetryCountRef.current = 0;
+          httpQuotaExhaustedRef.current = false;
+          setQuotaRetriesExhausted(false);
+          setQuotaCountdownSeconds(0);
+          clearHttpQuotaTimers();
+        }
+
+        while (httpPendingBatchesRef.current.length > 0) {
+          const now = Date.now();
+          const quotaWaitMs = httpCooldownUntilRef.current - now;
+          if (quotaWaitMs > 0) {
+            const totalSamples = syncPendingAudioState();
+            scheduleHttpQueueWakeup(quotaWaitMs, {
+              isQuotaBackoff: true,
+              bufferedSamples: totalSamples,
+            });
+            break;
+          }
+
+          if (!options?.manualOverride && httpLastTranscribeAttemptAtRef.current > 0) {
+            const elapsedSinceLast = now - httpLastTranscribeAttemptAtRef.current;
+            const pacingWaitMs = LIVE_MIN_REQUEST_INTERVAL_MS - elapsedSinceLast;
+            if (pacingWaitMs > 0) {
+              const totalSamples = syncPendingAudioState();
+              const bufferedSec = estimatePcmSeconds(totalSamples);
+              setQuotaNotice(
+                `Buffering speech (${bufferedSec}s ready) to stay within the 3 requests/min Gemini transcription rate limit...`
+              );
+              scheduleHttpQueueWakeup(pacingWaitMs, {
+                isQuotaBackoff: false,
+                bufferedSamples: totalSamples,
+              });
+              break;
+            }
+          }
+
+          const { batch, poppedBatches, remaining, totalSamples } =
+            takeCoalescedPcmBatch(httpPendingBatchesRef.current);
+          if (batch.length === 0 || totalSamples === 0) {
+            httpPendingBatchesRef.current = remaining;
+            syncPendingAudioState();
+            continue;
+          }
+
+          const wavBlob = encodeInt16ChunksToWavBlob(
+            batch,
+            LIVE_AUDIO_SAMPLE_RATE
+          );
+          if (wavBlob.size <= 44) {
+            httpPendingBatchesRef.current = remaining;
+            syncPendingAudioState();
+            continue;
+          }
+
+          httpPendingBatchesRef.current = remaining;
+          syncPendingAudioState(totalSamples);
+          setIsFlushingPendingAudio(true);
+          setInterimText(
+            `Transcribing ${estimatePcmSeconds(totalSamples)}s speech batch...`
+          );
+
+          const targetEndpoint =
+            httpChunkUrlRef.current || '/api/ai/live-chunk';
+          httpLastTranscribeAttemptAtRef.current = Date.now();
+
+          try {
+            const form = new FormData();
+            form.append('audio', wavBlob, 'live-chunk.wav');
+            form.append('languageMode', languageModeRef.current);
+            const recentWords = (
+              finalTextRef.current ||
+              formattedTextRef.current ||
+              originalTextRef.current
+            ).slice(-160);
+            if (recentWords) {
+              form.append('previousContext', recentWords);
+            }
+
+            const res = await fetch(targetEndpoint, {
+              method: 'POST',
+              body: form,
+            });
+            const data = await parseJsonResponse<{
+              text?: string;
+              empty?: boolean;
+              detectedLanguage?: string;
+            }>(res, 'Live speech transcription failed.');
+
+            httpQuotaRetryCountRef.current = 0;
+            httpQuotaExhaustedRef.current = false;
+            setQuotaRetriesExhausted(false);
+            setQuotaCountdownSeconds(0);
+            setQuotaNotice(null);
+            setErrorMsg(null);
+            if (errorCategory === 'ai') {
+              setErrorCategory(null);
+            }
+            syncPendingAudioState();
+
+            if (data.text && data.text.trim()) {
+              await applyHttpTranscribedChunk(
+                data.text.trim(),
+                data.detectedLanguage
+              );
+            }
+          } catch (err: unknown) {
+            // Lossless preservation: always restore failed audio batch to the front of the queue!
+            httpPendingBatchesRef.current = [
+              ...poppedBatches,
+              ...httpPendingBatchesRef.current,
+            ];
+            const bufferedSamples = syncPendingAudioState();
+            const bufferedSeconds = estimatePcmSeconds(bufferedSamples);
+
+            const apiErr = err instanceof HttpApiError ? err : null;
+            const msg =
+              err instanceof Error
+                ? err.message
+                : 'Live dictation request failed.';
+            const lower = msg.toLowerCase();
+            const isQuotaError =
+              apiErr?.status === 429 ||
+              apiErr?.code === 'RESOURCE_EXHAUSTED' ||
+              lower.includes('resource_exhausted') ||
+              lower.includes('quota') ||
+              lower.includes('rate limit') ||
+              lower.includes('429');
+
+            if (isQuotaError) {
+              const attempt = httpQuotaRetryCountRef.current;
+              httpQuotaRetryCountRef.current = attempt + 1;
+
+              const waitSec = computeQuotaBackoffSeconds(
+                attempt,
+                apiErr?.retryAfterSeconds
+              );
+              httpCooldownUntilRef.current = Date.now() + waitSec * 1000;
+
+              if (attempt >= LIVE_MAX_AUTO_QUOTA_RETRIES) {
+                httpQuotaExhaustedRef.current = true;
+                setQuotaRetriesExhausted(true);
+                setQuotaCountdownSeconds(0);
+                setQuotaNotice(
+                  formatQuotaCooldownMessage({
+                    countdownSeconds: 0,
+                    bufferedSeconds,
+                    retriesExhausted: true,
+                  })
+                );
+              } else {
+                setQuotaRetriesExhausted(false);
+                scheduleHttpQueueWakeup(waitSec * 1000, {
+                  isQuotaBackoff: true,
+                  bufferedSamples,
+                });
+              }
+              break;
+            }
+
+            const isConfigOrAuthError =
+              apiErr?.status === 401 ||
+              apiErr?.status === 403 ||
+              apiErr?.status === 503 ||
+              apiErr?.code === 'AI_UNCONFIGURED' ||
+              apiErr?.code === 'API_KEY_INVALID' ||
+              lower.includes('api key') ||
+              lower.includes('not configured');
+
+            if (isConfigOrAuthError) {
+              shouldKeepAliveRef.current = false;
+              wsAuthenticatedRef.current = false;
+              setErrorCategory('ai');
+              setErrorMsg(msg);
+              updateStatus('error');
+              break;
+            }
+
+            setErrorCategory('network');
+            setErrorMsg(
+              `${msg} (${bufferedSeconds}s of spoken audio remains safely buffered — click "Transcribe Buffered Audio" to retry.)`
+            );
+            break;
+          } finally {
+            setIsFlushingPendingAudio(false);
+            setInterimText('');
+          }
+        }
+      };
+
+      const workerPromise = run().finally(() => {
+        if (httpQueueWorkerRef.current === workerPromise) {
+          httpQueueWorkerRef.current = null;
+        }
+      });
+      httpQueueWorkerRef.current = workerPromise;
+      return workerPromise;
+    },
+    [
+      applyHttpTranscribedChunk,
+      clearHttpQuotaTimers,
+      errorCategory,
+      scheduleHttpQueueWakeup,
+      syncPendingAudioState,
+    ]
+  );
+
+  useEffect(() => {
+    processHttpAudioQueueRef.current = processHttpAudioQueue;
+  }, [processHttpAudioQueue]);
+
   const flushHttpAudioBuffer = useCallback(
     (force = false): Promise<void> => {
-      const minSamples = force ? 3200 : 6400; // ~0.2s on force flush, ~0.4s normally at 16kHz
-      if (
-        !httpHasSpeechRef.current ||
-        httpBufferedSamplesRef.current < minSamples ||
-        httpBufferedPcmRef.current.length === 0
-      ) {
+      const now = Date.now();
+      const canFlush = shouldFlushLiveAudioBatch({
+        hasSpeech: httpHasSpeechRef.current,
+        bufferedSamples: httpBufferedSamplesRef.current,
+        utteranceDurationMs: httpFirstSpeechAtRef.current
+          ? now - httpFirstSpeechAtRef.current
+          : 0,
+        silenceDurationMs: httpLastSpeechAtRef.current
+          ? now - httpLastSpeechAtRef.current
+          : 0,
+        force,
+      });
+
+      if (!canFlush || httpBufferedPcmRef.current.length === 0) {
         if (force) {
           httpBufferedPcmRef.current = [];
           httpBufferedSamplesRef.current = 0;
@@ -845,82 +1215,27 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
           httpFirstSpeechAtRef.current = 0;
           httpLastSpeechAtRef.current = 0;
         }
-        return httpUploadChainRef.current;
+        return httpPendingBatchesRef.current.length > 0 && force
+          ? processHttpAudioQueue()
+          : httpQueueWorkerRef.current ?? Promise.resolve();
       }
 
-      const chunksToSend = httpBufferedPcmRef.current;
+      const chunksToQueue = httpBufferedPcmRef.current;
       httpBufferedPcmRef.current = [];
       httpBufferedSamplesRef.current = 0;
       httpHasSpeechRef.current = false;
       httpFirstSpeechAtRef.current = 0;
       httpLastSpeechAtRef.current = 0;
 
-      const wavBlob = encodeInt16ChunksToWavBlob(chunksToSend, 16000);
-      const targetEndpoint = httpChunkUrlRef.current || '/api/ai/live-chunk';
+      httpPendingBatchesRef.current = [
+        ...httpPendingBatchesRef.current,
+        chunksToQueue,
+      ];
+      syncPendingAudioState();
 
-      httpUploadChainRef.current = httpUploadChainRef.current
-        .then(async () => {
-          if (wavBlob.size <= 44) return;
-          setInterimText('Transcribing speech...');
-          const form = new FormData();
-          form.append('audio', wavBlob, 'live-chunk.wav');
-          form.append('languageMode', languageModeRef.current);
-          const recentWords = (
-            finalTextRef.current ||
-            formattedTextRef.current ||
-            originalTextRef.current
-          ).slice(-160);
-          if (recentWords) {
-            form.append('previousContext', recentWords);
-          }
-
-          const res = await fetch(targetEndpoint, {
-            method: 'POST',
-            body: form,
-          });
-          const data = await parseJsonResponse<{
-            text?: string;
-            empty?: boolean;
-            detectedLanguage?: string;
-          }>(res, 'Live speech transcription failed.');
-
-          if (data.text && data.text.trim()) {
-            await applyHttpTranscribedChunk(
-              data.text.trim(),
-              data.detectedLanguage
-            );
-          }
-        })
-        .catch((err: unknown) => {
-          const msg =
-            err instanceof Error
-              ? err.message
-              : 'Live dictation request failed.';
-          const lower = msg.toLowerCase();
-          if (
-            lower.includes('api key') ||
-            lower.includes('gemini') ||
-            lower.includes('not configured')
-          ) {
-            shouldKeepAliveRef.current = false;
-            wsAuthenticatedRef.current = false;
-            setErrorCategory('ai');
-            setErrorMsg(msg);
-            updateStatus('error');
-          } else if (lower.includes('quota') || lower.includes('429')) {
-            setQuotaNotice(msg);
-          } else {
-            setErrorCategory('network');
-            setErrorMsg(msg);
-          }
-        })
-        .finally(() => {
-          setInterimText('');
-        });
-
-      return httpUploadChainRef.current;
+      return processHttpAudioQueue();
     },
-    [applyHttpTranscribedChunk]
+    [processHttpAudioQueue, syncPendingAudioState]
   );
 
   const ensureLocalLiveProjectReady = useCallback(async () => {
@@ -1204,6 +1519,28 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
           const errCode = typeof msg.code === 'string' ? msg.code : '';
           const message =
             (msg.message as string) || 'Live transcription error occurred.';
+          const retryAfterSec =
+            typeof msg.retryAfterSeconds === 'number' && msg.retryAfterSeconds > 0
+              ? Math.ceil(msg.retryAfterSeconds)
+              : undefined;
+
+          if (errCode === 'RESOURCE_EXHAUSTED') {
+            // Never loop WS reconnects tightly when Gemini quota is exhausted
+            shouldKeepAliveRef.current = false;
+            setErrorCategory('ai');
+            setQuotaNotice(
+              retryAfterSec
+                ? `${message} Wait ${retryAfterSec}s before starting again, or continue typing manually.`
+                : message
+            );
+            setErrorMsg(message);
+            updateStatus('error');
+            if (!settled) {
+              settled = true;
+              reject(new Error(message));
+            }
+            return;
+          }
 
           const category: DictationErrorCategory =
             errCode === 'AI_UNCONFIGURED' || errCode === 'UPSTREAM_CONNECT_FAILED'
@@ -1473,8 +1810,13 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
           const silenceDuration = now - httpLastSpeechAtRef.current;
           const utteranceDuration = now - httpFirstSpeechAtRef.current;
           if (
-            (silenceDuration >= 650 && utteranceDuration >= 450) ||
-            utteranceDuration >= 4500
+            shouldFlushLiveAudioBatch({
+              hasSpeech: httpHasSpeechRef.current,
+              bufferedSamples: httpBufferedSamplesRef.current,
+              utteranceDurationMs: utteranceDuration,
+              silenceDurationMs: silenceDuration,
+              force: false,
+            })
           ) {
             void flushHttpAudioBuffer(false);
           }
@@ -1743,7 +2085,13 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
   const handleStart = async () => {
     setErrorMsg(null);
-    setQuotaNotice(null);
+    httpQuotaRetryCountRef.current = 0;
+    httpQuotaExhaustedRef.current = false;
+    setQuotaRetriesExhausted(false);
+    if (httpPendingBatchesRef.current.length === 0) {
+      setQuotaNotice(null);
+      setQuotaCountdownSeconds(0);
+    }
     setErrorCategory(null);
     setInterimText('');
     setRecordedVoiceBlob(null);
@@ -2044,11 +2392,15 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   useEffect(() => {
     return () => {
       flushPendingSaveSyncRef.current(true);
+      clearHttpQuotaTimers();
       if (wsSyncDebounceRef.current) {
         window.clearTimeout(wsSyncDebounceRef.current);
       }
       if (retryTimerRef.current) {
         window.clearTimeout(retryTimerRef.current);
+      }
+      if (manglishTimerRef.current) {
+        window.clearTimeout(manglishTimerRef.current);
       }
       shouldKeepAliveRef.current = false;
       wsAuthenticatedRef.current = false;
@@ -2063,7 +2415,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       }
       downloadUrlsToRevokeRef.current = [];
     };
-  }, []);
+  }, [clearHttpQuotaTimers]);
 
   // Proofreading & editing actions
   const handleRunManualProofread = async () => {
@@ -2295,6 +2647,195 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   const handleRetrySave = () => {
     retryAttemptRef.current = 0;
     void saveManualDraftToDb({ notice: 'saved', refresh: false });
+  };
+
+  const runManglishConversion = useCallback(
+    async (options: { force?: boolean; tab?: 'formatted' | 'corrected' } = {}) => {
+      const targetTab =
+        options.tab ??
+        (textTabRef.current === 'corrected' ? 'corrected' : 'formatted');
+      const snapshot =
+        targetTab === 'corrected'
+          ? finalTextRef.current
+          : formattedTextRef.current;
+
+      if (!snapshot.trim()) return;
+      const lang = languageModeRef.current;
+      if (!options.force && !hasLikelyManglish(snapshot, lang)) {
+        return;
+      }
+      if (!options.force && snapshot === lastSkippedManglishRef.current) {
+        return;
+      }
+
+      setIsTransliterating(true);
+      try {
+        let convertedText = snapshot;
+        let changed = false;
+
+        try {
+          const res = await fetch('/api/ai/transliterate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: snapshot,
+              languageMode: lang,
+              force: Boolean(options.force),
+            }),
+          });
+          if (res.ok) {
+            const data = await parseJsonResponse<{
+              convertedText?: string;
+              changed?: boolean;
+            }>(res, 'Transliteration failed.');
+            if (typeof data.convertedText === 'string' && data.convertedText.trim()) {
+              convertedText = data.convertedText;
+              changed = Boolean(data.changed) && convertedText !== snapshot;
+            }
+          } else {
+            const fb = fallbackManglishToMalayalam(snapshot);
+            convertedText = fb;
+            changed = fb !== snapshot;
+          }
+        } catch {
+          const fb = fallbackManglishToMalayalam(snapshot);
+          convertedText = fb;
+          changed = fb !== snapshot;
+        }
+
+        if (!changed || !convertedText.trim()) {
+          lastSkippedManglishRef.current =
+            targetTab === 'corrected'
+              ? finalTextRef.current
+              : formattedTextRef.current;
+          return;
+        }
+
+        const current =
+          targetTab === 'corrected'
+            ? finalTextRef.current
+            : formattedTextRef.current;
+        const activeNode =
+          targetTab === 'corrected'
+            ? correctedTextareaRef.current
+            : editorTextareaRef.current;
+        const prevSelEnd = activeNode?.selectionEnd ?? current.length;
+
+        let nextMerged: string | null = null;
+        if (current === snapshot) {
+          nextMerged = convertedText;
+        } else if (current.startsWith(snapshot)) {
+          const tail = current.slice(snapshot.length);
+          const needsSpace =
+            tail.length > 0 &&
+            !/^\s/.test(tail) &&
+            !/\s$/.test(convertedText) &&
+            /\s$/.test(snapshot);
+          nextMerged = convertedText + (needsSpace ? ' ' : '') + tail;
+        }
+
+        if (!nextMerged) {
+          return;
+        }
+
+        if (targetTab === 'corrected') {
+          finalTextRef.current = nextMerged;
+          setFinalText(nextMerged);
+        } else {
+          formattedTextRef.current = nextMerged;
+          finalTextRef.current = nextMerged;
+          setFormattedText(nextMerged);
+          setFinalText(nextMerged);
+        }
+
+        setWordCount(countEditorWords(nextMerged));
+        setDetectedLanguage(
+          detectEditorLanguage(nextMerged, languageModeRef.current)
+        );
+        setUndoManglishSnapshot({
+          tab: targetTab,
+          previous: snapshot,
+          converted: convertedText,
+        });
+        markEditorDirty();
+
+        window.requestAnimationFrame(() => {
+          const node =
+            targetTab === 'corrected'
+              ? correctedTextareaRef.current
+              : editorTextareaRef.current;
+          if (!node || document.activeElement !== node) return;
+          const delta = convertedText.length - snapshot.length;
+          const nextCursor = Math.max(
+            0,
+            Math.min(nextMerged!.length, prevSelEnd + delta)
+          );
+          node.setSelectionRange(nextCursor, nextCursor);
+        });
+      } finally {
+        setIsTransliterating(false);
+      }
+    },
+    [markEditorDirty]
+  );
+
+  const scheduleAutoManglish = useCallback(
+    (nextText: string, tab: 'formatted' | 'corrected') => {
+      if (manglishTimerRef.current) {
+        window.clearTimeout(manglishTimerRef.current);
+        manglishTimerRef.current = null;
+      }
+      if (!autoManglishEnabledRef.current || languageModeRef.current === 'en') {
+        return;
+      }
+      if (!hasLikelyManglish(nextText, languageModeRef.current)) {
+        return;
+      }
+      const endedBoundary = /[\s.,?!;\n]$/.test(nextText);
+      const delayMs = endedBoundary ? 420 : 850;
+      manglishTimerRef.current = window.setTimeout(() => {
+        manglishTimerRef.current = null;
+        void runManglishConversion({ force: false, tab });
+      }, delayMs);
+    },
+    [runManglishConversion]
+  );
+
+  const handleUndoManglish = () => {
+    if (!undoManglishSnapshot) return;
+    if (manglishTimerRef.current) {
+      window.clearTimeout(manglishTimerRef.current);
+      manglishTimerRef.current = null;
+    }
+    const { tab, previous, converted } = undoManglishSnapshot;
+    const current =
+      tab === 'corrected' ? finalTextRef.current : formattedTextRef.current;
+    const restored = current.startsWith(converted)
+      ? previous + current.slice(converted.length)
+      : previous;
+    lastSkippedManglishRef.current = restored;
+
+    if (tab === 'corrected') {
+      finalTextRef.current = restored;
+      setFinalText(restored);
+    } else {
+      formattedTextRef.current = restored;
+      finalTextRef.current = restored;
+      setFormattedText(restored);
+      setFinalText(restored);
+    }
+    setWordCount(countEditorWords(restored));
+    setDetectedLanguage(detectEditorLanguage(restored, languageModeRef.current));
+    setUndoManglishSnapshot(null);
+    markEditorDirty();
+
+    window.requestAnimationFrame(() => {
+      const node =
+        tab === 'corrected'
+          ? correctedTextareaRef.current
+          : editorTextareaRef.current;
+      node?.focus();
+    });
   };
 
   const handleCopy = async (text: string) => {
@@ -2658,7 +3199,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                     }
                   }}
                   placeholder="Script title (optional)"
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-900"
                 />
                 <select
                   value={languageMode}
@@ -2733,16 +3274,60 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
             </div>
           )}
 
-          {quotaNotice && (
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
-              <span>{quotaNotice}</span>
-              <button
-                type="button"
-                onClick={() => setQuotaNotice(null)}
-                className="rounded-md border border-amber-300 px-2.5 py-1 text-xs font-medium hover:bg-amber-100 dark:border-amber-800 dark:hover:bg-amber-900/40 whitespace-nowrap shrink-0"
-              >
-                Dismiss
-              </button>
+          {(quotaNotice || pendingAudioSeconds > 0) && (
+            <div
+              role="status"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+              <div className="space-y-1">
+                <p className="font-medium">
+                  {quotaNotice ||
+                    `${pendingAudioSeconds}s of recorded speech is buffered and ready to transcribe.`}
+                </p>
+                {pendingAudioSeconds > 0 && (
+                  <p className="text-[11px] opacity-90">
+                    Buffered audio preserved: {pendingAudioSeconds}s
+                    {quotaCountdownSeconds > 0
+                      ? ` · Next automatic retry in ${quotaCountdownSeconds}s`
+                      : quotaRetriesExhausted
+                        ? ' · Auto-retry paused to protect quota'
+                        : ''}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {pendingAudioSeconds > 0 && (
+                  <button
+                    type="button"
+                    disabled={isFlushingPendingAudio}
+                    onClick={() =>
+                      void processHttpAudioQueue({
+                        manualOverride: true,
+                        allowImmediateIfReady: true,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {isFlushingPendingAudio ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {isFlushingPendingAudio
+                      ? 'Transcribing...'
+                      : 'Transcribe Buffered Audio'}
+                  </button>
+                )}
+                {quotaNotice && (
+                  <button
+                    type="button"
+                    onClick={() => setQuotaNotice(null)}
+                    className="rounded-md border border-amber-300 px-2.5 py-1 text-xs font-medium hover:bg-amber-100 dark:border-amber-800 dark:hover:bg-amber-900/40 whitespace-nowrap shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -2825,7 +3410,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                   }
                 }}
                 placeholder="Script title (optional)"
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-900"
               />
               <select
                 value={languageMode}
@@ -2898,6 +3483,33 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
               >
                 Dismiss
               </button>
+            </div>
+          )}
+
+          {(quotaNotice || pendingAudioSeconds > 0) && (
+            <div
+              role="status"
+              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+              <span>
+                {quotaNotice ||
+                  `${pendingAudioSeconds}s of recorded speech is safely buffered and ready to transcribe.`}
+              </span>
+              {pendingAudioSeconds > 0 && (
+                <button
+                  type="button"
+                  disabled={isFlushingPendingAudio}
+                  onClick={() =>
+                    void processHttpAudioQueue({
+                      manualOverride: true,
+                      allowImmediateIfReady: true,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isFlushingPendingAudio ? 'Transcribing...' : 'Transcribe Buffered Audio'}
+                </button>
+              )}
             </div>
           )}
 
@@ -3022,6 +3634,63 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                     <AlignRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
+              )}
+
+              {textTab !== 'original' && (
+                <>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setAutoManglishEnabled((prev) => !prev)}
+                    title="Automatically convert Manglish words (Malayalam typed in English letters) to Malayalam script while keeping English words"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      autoManglishEnabled && languageMode !== 'en'
+                        ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Languages className="h-3.5 w-3.5" />
+                    Auto Manglish:{' '}
+                    {autoManglishEnabled && languageMode !== 'en' ? 'On' : 'Off'}
+                  </button>
+
+                  {canFormatOrProofread && (
+                    <button
+                      type="button"
+                      disabled={isTransliterating}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() =>
+                        void runManglishConversion({
+                          force: true,
+                          tab: textTab === 'corrected' ? 'corrected' : 'formatted',
+                        })
+                      }
+                      title="Convert Manglish words in the editor to Malayalam"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      {isTransliterating ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Languages className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                      )}
+                      Manglish → മലയാളം
+                    </button>
+                  )}
+
+                  {undoManglishSnapshot &&
+                    undoManglishSnapshot.tab ===
+                      (textTab === 'corrected' ? 'corrected' : 'formatted') && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={handleUndoManglish}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200 whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Undo Manglish
+                      </button>
+                    )}
+                </>
               )}
 
               {!isStreamingVoice && canFormatOrProofread && (
@@ -3195,14 +3864,23 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                   setDetectedLanguage(
                     detectEditorLanguage(next, languageModeRef.current)
                   );
+                  if (
+                    undoManglishSnapshot &&
+                    undoManglishSnapshot.tab === 'formatted' &&
+                    next !== undoManglishSnapshot.converted &&
+                    !next.startsWith(undoManglishSnapshot.converted)
+                  ) {
+                    setUndoManglishSnapshot(null);
+                  }
                   markEditorDirty();
+                  scheduleAutoManglish(next, 'formatted');
                 }}
                 placeholder={
                   isStreamingVoice
                     ? 'Listening... speak naturally or continue typing directly here.'
                     : 'Type your script here in Malayalam, English, or mixed Malayalam-English — or enable Voice Typing anytime...'
                 }
-                className={`malayalam-prose mt-3 min-h-[340px] sm:min-h-[380px] w-full resize-y rounded-lg border p-4 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-500 ${
+                className={`malayalam-prose mt-3 min-h-[340px] sm:min-h-[380px] w-full resize-y rounded-lg border p-4 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-950 ${
                   isStreamingVoice
                     ? 'border-indigo-300 bg-slate-50/70 dark:border-indigo-900'
                     : 'border-slate-200 bg-slate-50/80 dark:border-slate-700'
@@ -3224,6 +3902,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
           ) : textTab === 'corrected' ? (
             <>
               <textarea
+                ref={correctedTextareaRef}
                 rows={15}
                 value={finalText}
                 onFocus={() => {
@@ -3244,10 +3923,19 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
                   setDetectedLanguage(
                     detectEditorLanguage(next, languageModeRef.current)
                   );
+                  if (
+                    undoManglishSnapshot &&
+                    undoManglishSnapshot.tab === 'corrected' &&
+                    next !== undoManglishSnapshot.converted &&
+                    !next.startsWith(undoManglishSnapshot.converted)
+                  ) {
+                    setUndoManglishSnapshot(null);
+                  }
                   markEditorDirty();
+                  scheduleAutoManglish(next, 'corrected');
                 }}
                 placeholder="Type or edit corrected script text here..."
-                className={`malayalam-prose mt-4 min-h-[340px] sm:min-h-[380px] w-full resize-y rounded-lg border p-4 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-500 ${
+                className={`malayalam-prose mt-4 min-h-[340px] sm:min-h-[380px] w-full resize-y rounded-lg border p-4 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-950 ${
                   isStreamingVoice
                     ? 'border-indigo-300 bg-slate-50/70 dark:border-indigo-900'
                     : 'border-slate-200 bg-slate-50/80 dark:border-slate-700'

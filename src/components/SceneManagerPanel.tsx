@@ -359,7 +359,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                         onChange={(e) =>
                           setEditDraft({ ...editDraft, title: e.target.value })
                         }
-                        className="rounded-md border border-slate-200 px-2.5 py-1 text-sm font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-sm font-semibold text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     ) : (
                       <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -467,7 +467,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                             originalDialogue: e.target.value,
                           })
                         }
-                        className="malayalam-prose mt-1 w-full rounded-lg border border-slate-200 p-2.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                        className="malayalam-prose mt-1 w-full rounded-lg border border-slate-200 bg-white p-2.5 text-sm text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div>
@@ -480,7 +480,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                         onChange={(e) =>
                           setEditDraft({ ...editDraft, voiceOver: e.target.value })
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div>
@@ -496,7 +496,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                             visualSuggestion: e.target.value,
                           })
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div>
@@ -512,7 +512,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                             onScreenText: e.target.value,
                           })
                         }
-                        className="malayalam-prose mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="malayalam-prose mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div>
@@ -529,7 +529,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                             durationEstimateSeconds: Number(e.target.value) || 15,
                           })
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div>
@@ -543,7 +543,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                           setEditDraft({ ...editDraft, location: e.target.value })
                         }
                         placeholder="Leave blank if not specified"
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div>
@@ -557,7 +557,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                           setEditDraft({ ...editDraft, timeOfDay: e.target.value })
                         }
                         placeholder="Leave blank if not specified"
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                     <div className="md:col-span-2">
@@ -573,7 +573,7 @@ export const SceneManagerPanel: React.FC<SceneManagerPanelProps> = ({
                             sceneDescription: e.target.value,
                           })
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
                   </div>

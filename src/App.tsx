@@ -185,6 +185,7 @@ const StudioShell: React.FC = () => {
     isUploading: isUploadingLogo,
     uploadLogo,
     resetLogo,
+    handleLogoLoadError,
   } = useBranding();
   const {
     supported: pushSupported,
@@ -699,6 +700,7 @@ const StudioShell: React.FC = () => {
           <img
             src={branding.logoUrl}
             alt="Scripto Logo"
+            onError={handleLogoLoadError}
             className="h-9 w-auto max-w-[120px] object-contain shrink-0"
           />
           <span className="font-display text-base font-bold tracking-tight whitespace-nowrap truncate">
@@ -755,6 +757,7 @@ const StudioShell: React.FC = () => {
                 <img
                   src={branding.logoUrl}
                   alt="Scripto Logo"
+                  onError={handleLogoLoadError}
                   className="h-8 w-auto max-w-[110px] object-contain shrink-0"
                 />
                 <span className="font-display text-base font-bold truncate">
@@ -818,6 +821,7 @@ const StudioShell: React.FC = () => {
             <img
               src={branding.logoUrl}
               alt="Scripto Logo"
+              onError={handleLogoLoadError}
               className="h-7 w-auto max-w-[96px] object-contain shrink-0"
             />
             <div className="truncate text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -886,6 +890,7 @@ const StudioShell: React.FC = () => {
                   <img
                     src={branding.logoUrl}
                     alt="Scripto Logo"
+                    onError={handleLogoLoadError}
                     className="h-12 w-auto max-w-[160px] object-contain shrink-0"
                   />
                   <div>
@@ -1257,7 +1262,7 @@ const StudioShell: React.FC = () => {
                         value={scriptSearch}
                         onChange={(e) => setScriptSearch(e.target.value)}
                         placeholder="Search scripts..."
-                        className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                       />
                     </div>
 
@@ -1692,6 +1697,7 @@ const StudioShell: React.FC = () => {
                     <img
                       src={branding.logoUrl}
                       alt="Current Studio Logo"
+                      onError={handleLogoLoadError}
                       className="max-h-20 w-auto max-w-full object-contain"
                     />
                   </div>
@@ -1780,7 +1786,7 @@ const StudioShell: React.FC = () => {
                       type="text"
                       value={settingsName}
                       onChange={(e) => setSettingsName(e.target.value)}
-                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 caret-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                     />
                   </div>
 
@@ -1897,7 +1903,7 @@ const StudioShell: React.FC = () => {
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="e.g., Malayalam Product Explainer"
-                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 caret-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                 />
               </div>
 
@@ -1910,7 +1916,7 @@ const StudioShell: React.FC = () => {
                   value={newDescription}
                   onChange={(e) => setNewDescription(e.target.value)}
                   placeholder="Brief episode or campaign note"
-                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 caret-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
                 />
               </div>
 
@@ -2006,7 +2012,7 @@ const StudioShell: React.FC = () => {
                   min={getTomorrowKolkataDateStr()}
                   value={completionDateDraft}
                   onChange={(e) => setCompletionDateDraft(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:caret-slate-100"
                 />
                 <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                   An automatic notification reminder is scheduled 1 day before

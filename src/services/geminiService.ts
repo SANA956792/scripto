@@ -10,6 +10,10 @@ import {
   ScriptFormatType,
   splitTextIntoFormattingChunks,
 } from '../utils/scriptFormatter.ts';
+import {
+  fallbackManglishToMalayalam,
+  hasLikelyManglish,
+} from '../utils/manglishTransliterator.ts';
 
 export class GeminiApiError extends Error {
   statusCode: number;
@@ -45,6 +49,7 @@ function getGeminiClient(): GoogleGenAI {
 
 export class GeminiQuotaError extends Error {
   statusCode = 429;
+  code = 'RESOURCE_EXHAUSTED';
   retryAfterSeconds?: number;
 
   constructor(message: string, retryAfterSeconds?: number) {
@@ -55,6 +60,13 @@ export class GeminiQuotaError extends Error {
 }
 
 const modelCooldownUntil = new Map<string, number>();
+let transcriptionQueueTail: Promise<unknown> = Promise.resolve();
+let transcriptionCooldownUntil = 0;
+
+export function resetTranscriptionQueueState(): void {
+  transcriptionQueueTail = Promise.resolve();
+  transcriptionCooldownUntil = 0;
+}
 
 function extractReadableGeminiMessage(err: unknown): string {
   const raw =
@@ -121,14 +133,72 @@ function isModelNotFoundError(err: unknown): boolean {
   return status === 404 || msg.includes('not_found') || msg.includes('is not found');
 }
 
-function extractRetrySeconds(err: unknown): number | undefined {
-  const msg =
-    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-  const match = msg.match(/"retryDelay":"(\d+)s"/i);
-  if (match) {
-    return Number(match[1]) || undefined;
+export function extractRetrySeconds(err: unknown): number | undefined {
+  if (err && typeof err === 'object') {
+    const anyErr = err as {
+      retryAfterSeconds?: unknown;
+      headers?: Record<string, unknown>;
+      response?: { headers?: { get?: (name: string) => string | null } };
+    };
+    if (
+      typeof anyErr.retryAfterSeconds === 'number' &&
+      Number.isFinite(anyErr.retryAfterSeconds) &&
+      anyErr.retryAfterSeconds > 0
+    ) {
+      return Math.min(300, Math.max(1, Math.ceil(anyErr.retryAfterSeconds)));
+    }
+    const rawHeader =
+      typeof anyErr.headers?.['retry-after'] === 'string'
+        ? anyErr.headers['retry-after']
+        : typeof anyErr.response?.headers?.get === 'function'
+          ? anyErr.response.headers.get('retry-after')
+          : null;
+    if (rawHeader) {
+      const parsedHeader = Number(rawHeader.trim());
+      if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+        return Math.min(300, Math.max(1, Math.ceil(parsedHeader)));
+      }
+    }
   }
+
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : JSON.stringify(err ?? '');
+
+  const jsonDelayStr = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonDelayStr) {
+    const sec = Math.ceil(Number(jsonDelayStr[1]));
+    if (Number.isFinite(sec) && sec > 0) return Math.min(300, sec);
+  }
+
+  const jsonDelayObj = msg.match(
+    /"retryDelay"\s*:\s*\{\s*"seconds"\s*:\s*(\d+)/i
+  );
+  if (jsonDelayObj) {
+    const sec = Math.ceil(Number(jsonDelayObj[1]));
+    if (Number.isFinite(sec) && sec > 0) return Math.min(300, sec);
+  }
+
+  const textDelay = msg.match(
+    /(?:retry\s+(?:in|after)|try\s+again\s+in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b/i
+  );
+  if (textDelay) {
+    const sec = Math.ceil(Number(textDelay[1]));
+    if (Number.isFinite(sec) && sec > 0) return Math.min(300, sec);
+  }
+
   return undefined;
+}
+
+function buildTranscribeQuotaMessage(retryAfterSeconds?: number): string {
+  const waitHint =
+    retryAfterSeconds && retryAfterSeconds > 0
+      ? ` Please wait about ${retryAfterSeconds}s before retrying.`
+      : ' Please wait a short moment before retrying.';
+  return `Gemini free-tier transcription quota reached (RESOURCE_EXHAUSTED — 3 requests/min on gemini-3.5-transcribe).${waitHint} Your audio remains safely preserved.`;
 }
 
 function classifyGeminiFailure(err: unknown): GeminiQuotaError | GeminiApiError {
@@ -136,10 +206,8 @@ function classifyGeminiFailure(err: unknown): GeminiQuotaError | GeminiApiError 
     return err;
   }
   if (isQuotaOrRateLimitError(err)) {
-    return new GeminiQuotaError(
-      `AI rate/quota limit reached: ${extractReadableGeminiMessage(err)}`,
-      extractRetrySeconds(err)
-    );
+    const retrySec = extractRetrySeconds(err);
+    return new GeminiQuotaError(buildTranscribeQuotaMessage(retrySec), retrySec);
   }
   if (isAuthOrKeyError(err)) {
     return new GeminiApiError(
@@ -301,16 +369,76 @@ function isRetryableUpstreamError(err: unknown): boolean {
   );
 }
 
-async function runWithTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (isRetryableUpstreamError(err)) {
-      await new Promise((r) => setTimeout(r, 1500));
-      return await fn();
+export async function executeQueuedTranscription<T>(
+  invoke: () => Promise<T>,
+  options: {
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+    maxServerWaitMs?: number;
+  } = {}
+): Promise<T> {
+  const sleepFn =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const nowFn = options.now ?? (() => Date.now());
+  const maxServerWaitMs = options.maxServerWaitMs ?? 10_000;
+
+  const task = async (): Promise<T> => {
+    const cooldownLeftMs = transcriptionCooldownUntil - nowFn();
+    if (cooldownLeftMs > maxServerWaitMs) {
+      const waitSec = Math.ceil(cooldownLeftMs / 1000);
+      throw new GeminiQuotaError(buildTranscribeQuotaMessage(waitSec), waitSec);
     }
-    throw err;
-  }
+    if (cooldownLeftMs > 0) {
+      await sleepFn(cooldownLeftMs);
+    }
+
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const result = await invoke();
+        transcriptionCooldownUntil = 0;
+        return result;
+      } catch (err) {
+        if (isQuotaOrRateLimitError(err)) {
+          const googleRetrySec = extractRetrySeconds(err);
+          const expBackoffSec = 2 * Math.pow(2, attempt); // 2s -> 4s -> 8s
+          const waitSec = googleRetrySec
+            ? Math.max(googleRetrySec, expBackoffSec)
+            : expBackoffSec;
+
+          transcriptionCooldownUntil = Math.max(
+            transcriptionCooldownUntil,
+            nowFn() + waitSec * 1000
+          );
+
+          const waitMs = waitSec * 1000;
+          if (attempt < maxAttempts - 1 && waitMs <= maxServerWaitMs) {
+            await sleepFn(waitMs);
+            continue;
+          }
+
+          throw new GeminiQuotaError(buildTranscribeQuotaMessage(waitSec), waitSec);
+        }
+
+        if (isRetryableUpstreamError(err) && attempt === 0) {
+          await sleepFn(1500);
+          continue;
+        }
+
+        throw classifyGeminiFailure(err);
+      }
+    }
+
+    throw new GeminiQuotaError(buildTranscribeQuotaMessage(20), 20);
+  };
+
+  const queuedPromise = transcriptionQueueTail.then(task, task);
+  transcriptionQueueTail = queuedPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  return queuedPromise;
 }
 
 export async function transcribeAudioFile(params: {
@@ -420,18 +548,7 @@ export async function transcribeAudioFile(params: {
     return (response.text ?? '').trim();
   };
 
-  try {
-    rawTranscript = await runWithTransientRetry(invokeTranscription);
-  } catch (err) {
-    if (isQuotaOrRateLimitError(err)) {
-      const retrySec = extractRetrySeconds(err);
-      throw new GeminiQuotaError(
-        'AI transcription quota on the free tier is temporarily exhausted. Please wait a moment and retry, or upgrade your API key in Settings > Secrets.',
-        retrySec
-      );
-    }
-    throw err;
-  }
+  rawTranscript = await executeQueuedTranscription(invokeTranscription);
 
   // Strip accidental markdown fences if any
   rawTranscript = rawTranscript
@@ -529,51 +646,47 @@ export async function transcribeLiveAudioChunk(params: {
     .filter(Boolean)
     .join('\n');
 
-  try {
-    const response = await runWithTransientRetry(async () => {
-      return ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: normalizedMime,
-                data: params.audioBuffer.toString('base64'),
-              },
+  const response = await executeQueuedTranscription(async () => {
+    return ai.models.generateContent({
+      model: 'gemini-3.5-transcribe',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: normalizedMime,
+              data: params.audioBuffer.toString('base64'),
             },
-            { text: chunkPrompt },
-          ],
-        },
-      });
+          },
+          { text: chunkPrompt },
+        ],
+      },
     });
+  });
 
-    let text = (response.text ?? '')
-      .replace(/^```(?:text|markdown)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
+  let text = (response.text ?? '')
+    .replace(/^```(?:text|markdown)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
 
-    if (!text || text === '[SILENCE]' || /^\[silence\]$/i.test(text)) {
-      return { text: '', empty: true, detectedLanguage: 'english' };
-    }
-
-    text = text.replace(/\[SILENCE\]/gi, '').trim();
-    if (!text) {
-      return { text: '', empty: true, detectedLanguage: 'english' };
-    }
-
-    const hasMalayalam = /[\u0D00-\u0D7F]/.test(text);
-    const hasLatin = /[A-Za-z]/.test(text);
-    const detectedLanguage: 'malayalam' | 'english' | 'mixed' =
-      hasMalayalam && hasLatin ? 'mixed' : hasMalayalam ? 'malayalam' : 'english';
-
-    return {
-      text,
-      empty: false,
-      detectedLanguage,
-    };
-  } catch (err) {
-    throw classifyGeminiFailure(err);
+  if (!text || text === '[SILENCE]' || /^\[silence\]$/i.test(text)) {
+    return { text: '', empty: true, detectedLanguage: 'english' };
   }
+
+  text = text.replace(/\[SILENCE\]/gi, '').trim();
+  if (!text) {
+    return { text: '', empty: true, detectedLanguage: 'english' };
+  }
+
+  const hasMalayalam = /[\u0D00-\u0D7F]/.test(text);
+  const hasLatin = /[A-Za-z]/.test(text);
+  const detectedLanguage: 'malayalam' | 'english' | 'mixed' =
+    hasMalayalam && hasLatin ? 'mixed' : hasMalayalam ? 'malayalam' : 'english';
+
+  return {
+    text,
+    empty: false,
+    detectedLanguage,
+  };
 }
 
 export interface GeneratedCorrection {
@@ -1109,4 +1222,89 @@ CRITICAL RULES:
         ? Math.round(scene.durationEstimateSeconds)
         : 15,
   }));
+}
+
+export interface ManglishTransliterationResult {
+  convertedText: string;
+  changed: boolean;
+}
+
+export async function transliterateManglishToMalayalam(params: {
+  text: string;
+  languageMode?: string;
+  force?: boolean;
+}): Promise<ManglishTransliterationResult> {
+  const original = params.text ?? '';
+  if (!original.trim()) {
+    return { convertedText: original, changed: false };
+  }
+
+  const languageMode = params.languageMode || 'auto';
+  if (!params.force && !hasLikelyManglish(original, languageMode)) {
+    return { convertedText: original, changed: false };
+  }
+
+  try {
+    const response = await generateContentWithQuotaFallback({
+      mode: 'live',
+      buildRequest: (model) => ({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Language mode: ${languageMode}\n\nConvert ONLY Manglish (Malayalam written in English letters) to Malayalam Unicode script in this text:\n<<<TEXT>>>\n${original}\n<<<END>>>`,
+              },
+            ],
+          },
+        ],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: `You are an expert Malayalam phonetic transliterator (Manglish to Malayalam Unicode U+0D00–U+0D7F).
+
+CRITICAL RULES:
+1. Convert Malayalam words typed in Latin/English letters (Manglish) into natural, accurate Malayalam Unicode script:
+   - "ente peru Sana" -> "എന്റെ പേര് സന"
+   - "sughamano" -> "സുഖമാണോ"
+   - "njan innu varum" -> "ഞാൻ ഇന്ന് വരും"
+   - "njan innu YouTube video upload cheyyum" -> "ഞാൻ ഇന്ന് YouTube video upload ചെയ്യും"
+2. When a person's name or place appears inside a Manglish/Malayalam sentence (like "ente peru Sana"), transliterate the name naturally into Malayalam ("എന്റെ പേര് സന").
+3. STRICTLY PRESERVE genuine English words and technical/platform terms (such as "YouTube", "video", "upload", "camera", "studio", "script", "podcast", "Instagram", "Reels") in their original English letters when writing mixed Malayalam-English (code-switched) sentences.
+4. DO NOT convert normal English sentences (like "Today we are shooting a video." or "Hello everyone, welcome back to my channel.") into Malayalam. Return pure English sentences completely unchanged.
+5. Keep any existing Malayalam Unicode text, line breaks, paragraph spacing, punctuation, numbers, URLs, and emails completely intact.
+6. NEVER summarize, rewrite, translate English words to Malayalam, or drop/erase any part of the user's text.
+7. Output ONLY the converted text (without <<<TEXT>>> markers, markdown fences, or explanations).`,
+        },
+      }),
+    });
+
+    let converted = (response.text ?? '')
+      .replace(/^```(?:text|markdown)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .replace(/^<<<TEXT>>>\n?/, '')
+      .replace(/\n?<<<END>>>$/, '');
+
+    // Preserve trailing whitespace/newline from original typing buffer
+    const trailingWsMatch = original.match(/(\s+)$/);
+    if (trailingWsMatch && !converted.endsWith(trailingWsMatch[1])) {
+      converted = converted.replace(/\s+$/, '') + trailingWsMatch[1];
+    }
+
+    if (!converted.trim()) {
+      const fb = fallbackManglishToMalayalam(original);
+      return { convertedText: fb, changed: fb !== original };
+    }
+
+    return {
+      convertedText: converted,
+      changed: converted !== original,
+    };
+  } catch (err) {
+    const fb = fallbackManglishToMalayalam(original);
+    if (fb !== original) {
+      return { convertedText: fb, changed: true };
+    }
+    throw classifyGeminiFailure(err);
+  }
 }

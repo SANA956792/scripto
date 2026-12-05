@@ -3,8 +3,14 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
+import {
+  clearCustomBrandingLocal,
+  getCustomBrandingLocal,
+  saveCustomBrandingLocal,
+} from '../lib/scriptoDb';
 import { parseJsonResponse } from '../utils/httpResponse';
 
 export interface BrandingState {
@@ -46,20 +52,25 @@ interface BrandingContextValue {
   refreshBranding: () => Promise<void>;
   uploadLogo: (file: File) => Promise<BrandingState>;
   resetLogo: () => Promise<BrandingState>;
+  handleLogoLoadError: () => void;
 }
 
 const BrandingContext = createContext<BrandingContextValue | null>(null);
+
+function isSafeLogoUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  if (url.startsWith('/')) return true;
+  return /^data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/i.test(
+    url.trim()
+  );
+}
 
 function readCachedBranding(): BrandingState {
   try {
     const raw = localStorage.getItem(BRANDING_CACHE_KEY);
     if (!raw) return DEFAULT_BRANDING;
     const parsed = JSON.parse(raw) as Partial<BrandingState>;
-    if (
-      typeof parsed.logoUrl === 'string' &&
-      parsed.logoUrl.startsWith('/') &&
-      typeof parsed.mimeType === 'string'
-    ) {
+    if (isSafeLogoUrl(parsed.logoUrl) && typeof parsed.mimeType === 'string') {
       return {
         logoUrl: parsed.logoUrl,
         isCustom: Boolean(parsed.isCustom),
@@ -84,8 +95,54 @@ function writeCachedBranding(state: BrandingState): void {
   try {
     localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(state));
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage quota errors for large custom logos (IndexedDB still holds full data URL)
   }
+}
+
+function resolveMimeTypeForFile(file: File): string {
+  const mime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_LOGO_MIMES.has(mime)) return mime;
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/png';
+}
+
+function readExactFileAsDataUrl(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Unable to read the selected logo image file.'));
+      }
+    };
+    reader.onerror = () => {
+      reject(new Error('Unable to read the selected logo image file.'));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function probeImageDimensions(
+  dataUrl: string
+): Promise<{ width: number | null; height: number | null }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        width: img.naturalWidth > 0 ? img.naturalWidth : null,
+        height: img.naturalHeight > 0 ? img.naturalHeight : null,
+      });
+    };
+    img.onerror = () => {
+      resolve({ width: null, height: null });
+    };
+    img.src = dataUrl;
+  });
 }
 
 function upsertHeadLink(
@@ -115,7 +172,7 @@ function upsertHeadLink(
 
 function syncDocumentBranding(state: BrandingState): void {
   if (typeof document === 'undefined') return;
-  const safeHref = state.logoUrl.startsWith('/')
+  const safeHref = isSafeLogoUrl(state.logoUrl)
     ? state.logoUrl
     : DEFAULT_BRANDING.logoUrl;
 
@@ -137,7 +194,9 @@ function syncDocumentBranding(state: BrandingState): void {
     ogImage.setAttribute('property', 'og:image');
     document.head.appendChild(ogImage);
   }
-  ogImage.content = safeHref;
+  ogImage.content = safeHref.startsWith('data:')
+    ? DEFAULT_BRANDING.logoUrl
+    : safeHref;
 }
 
 export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
@@ -146,8 +205,14 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [branding, setBranding] = useState<BrandingState>(readCachedBranding);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
+  const brandingRef = useRef<BrandingState>(branding);
+
+  useEffect(() => {
+    brandingRef.current = branding;
+  }, [branding]);
 
   const applyBrandingState = useCallback((next: BrandingState) => {
+    brandingRef.current = next;
     setBranding(next);
     writeCachedBranding(next);
     syncDocumentBranding(next);
@@ -155,12 +220,29 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const refreshBranding = useCallback(async () => {
     try {
+      // 1. Check local browser IndexedDB first so custom uploaded logos survive serverless cold starts
+      const localCustom = await getCustomBrandingLocal();
+      if (localCustom && localCustom.isCustom && isSafeLogoUrl(localCustom.logoUrl)) {
+        applyBrandingState(localCustom);
+        setIsLoading(false);
+        return;
+      }
+
+      // 2. Otherwise query server branding endpoint
       const res = await fetch('/api/branding', { cache: 'no-store' });
       const data = await parseJsonResponse<BrandingState>(
         res,
         'Unable to load studio branding.'
       );
-      if (data && typeof data.logoUrl === 'string') {
+      if (data && isSafeLogoUrl(data.logoUrl)) {
+        // Never downgrade an active local custom data: logo back to server default
+        if (
+          !data.isCustom &&
+          brandingRef.current.isCustom &&
+          brandingRef.current.logoUrl.startsWith('data:')
+        ) {
+          return;
+        }
         applyBrandingState({
           logoUrl: data.logoUrl,
           isCustom: Boolean(data.isCustom),
@@ -207,18 +289,41 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
 
       setIsUploading(true);
       try {
-        const formData = new FormData();
-        formData.append('logo', file);
-        const res = await fetch('/api/branding/logo', {
-          method: 'POST',
-          body: formData,
-        });
-        const saved = await parseJsonResponse<BrandingState>(
-          res,
-          'Unable to upload logo.'
-        );
-        applyBrandingState(saved);
-        return saved;
+        // Read exact unmodified bytes as a lossless data: URL and persist locally in IndexedDB
+        const dataUrl = await readExactFileAsDataUrl(file);
+        const resolvedMime = resolveMimeTypeForFile(file);
+        const dims = await probeImageDimensions(dataUrl);
+        const nowIso = new Date().toISOString();
+
+        const exactLocalState: BrandingState = {
+          logoUrl: dataUrl,
+          isCustom: true,
+          mimeType: resolvedMime,
+          originalFilename: file.name || 'custom-logo',
+          width: dims.width,
+          height: dims.height,
+          updatedAt: nowIso,
+        };
+
+        await saveCustomBrandingLocal(exactLocalState);
+        applyBrandingState(exactLocalState);
+
+        // Best-effort sync to server so manifest/SSR metadata also stays aware when writable
+        try {
+          const formData = new FormData();
+          formData.append('logo', file);
+          const res = await fetch('/api/branding/logo', {
+            method: 'POST',
+            body: formData,
+          });
+          if (!res.ok) {
+            console.warn('Server logo upload returned HTTP', res.status);
+          }
+        } catch {
+          // Non-fatal: exact uploaded logo is already persisted locally
+        }
+
+        return exactLocalState;
       } finally {
         setIsUploading(false);
       }
@@ -229,18 +334,35 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
   const resetLogo = useCallback(async (): Promise<BrandingState> => {
     setIsUploading(true);
     try {
-      const res = await fetch('/api/branding/logo', {
-        method: 'DELETE',
-      });
-      const restored = await parseJsonResponse<BrandingState>(
-        res,
-        'Unable to restore default logo.'
-      );
+      await clearCustomBrandingLocal().catch(() => undefined);
+      let restored = DEFAULT_BRANDING;
+      try {
+        const res = await fetch('/api/branding/logo', {
+          method: 'DELETE',
+        });
+        if (res.ok) {
+          const data = await parseJsonResponse<BrandingState>(
+            res,
+            'Unable to restore default logo.'
+          );
+          if (data && isSafeLogoUrl(data.logoUrl)) {
+            restored = data;
+          }
+        }
+      } catch {
+        // Fall back to DEFAULT_BRANDING
+      }
       applyBrandingState(restored);
       return restored;
     } finally {
       setIsUploading(false);
     }
+  }, [applyBrandingState]);
+
+  const handleLogoLoadError = useCallback(() => {
+    if (brandingRef.current.logoUrl === DEFAULT_BRANDING.logoUrl) return;
+    void clearCustomBrandingLocal().catch(() => undefined);
+    applyBrandingState(DEFAULT_BRANDING);
   }, [applyBrandingState]);
 
   return (
@@ -252,6 +374,7 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({
         refreshBranding,
         uploadLogo,
         resetLogo,
+        handleLogoLoadError,
       }}
     >
       {children}

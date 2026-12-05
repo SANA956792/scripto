@@ -9,6 +9,7 @@ import {
   ScriptFormatType,
 } from '../utils/scriptFormatter.ts';
 import {
+  extractRetrySeconds,
   formatProfessionalScript,
   GeminiQuotaError,
   generateProofreadCorrections,
@@ -455,6 +456,22 @@ export function attachLiveDictationWebSocket(server: http.Server) {
                 },
                 onerror: (err: unknown) => {
                   console.error(`Gemini Live (${version}) transcription error:`, err);
+                  const errMsg =
+                    err instanceof Error ? err.message : String(err ?? '');
+                  const isQuota =
+                    errMsg.includes('RESOURCE_EXHAUSTED') ||
+                    errMsg.includes('429') ||
+                    errMsg.toLowerCase().includes('quota');
+                  if (isQuota) {
+                    const retryAfterSeconds = extractRetrySeconds(err) ?? 30;
+                    sendJson({
+                      type: 'error',
+                      code: 'RESOURCE_EXHAUSTED',
+                      retryAfterSeconds,
+                      message: `Gemini live transcription quota reached. Please wait about ${retryAfterSeconds}s before retrying.`,
+                    });
+                    return;
+                  }
                   if (sessionEstablished && !isClosing) {
                     sendJson({
                       type: 'upstream_error',
@@ -511,10 +528,24 @@ export function attachLiveDictationWebSocket(server: http.Server) {
               ? err.message
               : 'Unable to start live dictation session.';
           const isConfigErr = rawMessage.includes('GEMINI_API_KEY');
+          const isQuotaErr =
+            rawMessage.includes('RESOURCE_EXHAUSTED') ||
+            rawMessage.includes('429') ||
+            rawMessage.toLowerCase().includes('quota');
+          const retryAfterSeconds = isQuotaErr
+            ? extractRetrySeconds(err) ?? 30
+            : undefined;
           sendJson({
             type: 'error',
-            code: isConfigErr ? 'AI_UNCONFIGURED' : 'UPSTREAM_CONNECT_FAILED',
-            message: rawMessage,
+            code: isConfigErr
+              ? 'AI_UNCONFIGURED'
+              : isQuotaErr
+                ? 'RESOURCE_EXHAUSTED'
+                : 'UPSTREAM_CONNECT_FAILED',
+            retryAfterSeconds,
+            message: isQuotaErr
+              ? `Gemini free-tier transcription quota reached. Please wait about ${retryAfterSeconds}s and try again.`
+              : rawMessage,
           });
           clientWs.close(4002, 'Connection failed');
         } finally {

@@ -6,6 +6,11 @@
     --font-display: 'Plus Jakarta Sans', 'Noto Sans Malayalam', system-ui, sans-serif;
     --font-sans: 'Manrope', 'Noto Sans Malayalam', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
   }
 
   html {

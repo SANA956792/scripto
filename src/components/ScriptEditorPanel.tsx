@@ -492,7 +492,8 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
             value={finalDraft}
             onChange={(e) => setFinalDraft(e.target.value)}
             rows={14}
-            className="malayalam-prose mt-4 w-full rounded-lg border border-slate-200 bg-slate-50 p-4 text-[15px] text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
+            placeholder="Edit your final script here..."
+            className="malayalam-prose mt-4 w-full rounded-lg border border-slate-200 bg-slate-50 p-4 text-[15px] text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-900"
           />
         </div>
       )}

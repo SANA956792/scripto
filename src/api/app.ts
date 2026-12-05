@@ -21,6 +21,7 @@ import {
   generateScenesFromScript,
   transcribeAudioFile,
   transcribeLiveAudioChunk,
+  transliterateManglishToMalayalam,
 } from '../services/geminiService.ts';
 import {
   ensureVapidKeys,
@@ -173,9 +174,12 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
     const now = Date.now();
     const history = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
     if (history.length >= maxRequests) {
-      res.setHeader('Retry-After', Math.ceil(windowMs / 1000));
+      const retryAfterSeconds = Math.ceil(windowMs / 1000);
+      res.setHeader('Retry-After', String(retryAfterSeconds));
       res.status(429).json({
         error: 'Rate limit exceeded. Please wait a moment before trying again.',
+        code: 'RESOURCE_EXHAUSTED',
+        retryAfterSeconds,
       });
       return;
     }
@@ -865,18 +869,28 @@ export function createApiApp(): Express {
 
         res.json(result);
       } catch (error: unknown) {
+        if (error instanceof GeminiQuotaError) {
+          if (error.retryAfterSeconds && error.retryAfterSeconds > 0) {
+            res.setHeader('Retry-After', String(error.retryAfterSeconds));
+          }
+          res.status(429).json({
+            error: error.message,
+            code: error.code || 'RESOURCE_EXHAUSTED',
+            retryAfterSeconds: error.retryAfterSeconds ?? null,
+          });
+          return;
+        }
         const statusCode =
-          error instanceof GeminiQuotaError
-            ? 429
-            : error instanceof GeminiApiError
-              ? error.statusCode
-              : 500;
+          error instanceof GeminiApiError ? error.statusCode : 500;
         const message =
           error instanceof Error
             ? error.message
             : 'Live audio chunk transcription failed.';
         console.error('Live chunk transcription error:', error);
-        res.status(statusCode).json({ error: message });
+        res.status(statusCode).json({
+          error: message,
+          code: error instanceof GeminiApiError ? error.code : undefined,
+        });
       }
     }
   );
@@ -936,18 +950,28 @@ export function createApiApp(): Express {
 
         res.json(result);
       } catch (error: unknown) {
+        if (error instanceof GeminiQuotaError) {
+          if (error.retryAfterSeconds && error.retryAfterSeconds > 0) {
+            res.setHeader('Retry-After', String(error.retryAfterSeconds));
+          }
+          res.status(429).json({
+            error: error.message,
+            code: error.code || 'RESOURCE_EXHAUSTED',
+            retryAfterSeconds: error.retryAfterSeconds ?? null,
+          });
+          return;
+        }
         const statusCode =
-          error instanceof GeminiQuotaError
-            ? 429
-            : error instanceof GeminiApiError
-              ? error.statusCode
-              : 500;
+          error instanceof GeminiApiError ? error.statusCode : 500;
         const message =
           error instanceof Error
             ? error.message
             : 'Transcription failed due to an AI provider error.';
         console.error('Stateless transcription error:', error);
-        res.status(statusCode).json({ error: message });
+        res.status(statusCode).json({
+          error: message,
+          code: error instanceof GeminiApiError ? error.code : undefined,
+        });
       } finally {
         if (tempFilePath) {
           await fsp.unlink(tempFilePath).catch(() => undefined);
@@ -973,12 +997,18 @@ export function createApiApp(): Express {
       });
       res.json({ corrections: suggestions });
     } catch (error: unknown) {
-      const statusCode =
-        error instanceof GeminiQuotaError
-          ? 429
-          : error instanceof GeminiApiError
-            ? error.statusCode
-            : 500;
+      if (error instanceof GeminiQuotaError) {
+        if (error.retryAfterSeconds && error.retryAfterSeconds > 0) {
+          res.setHeader('Retry-After', String(error.retryAfterSeconds));
+        }
+        res.status(429).json({
+          error: error.message,
+          code: error.code || 'RESOURCE_EXHAUSTED',
+          retryAfterSeconds: error.retryAfterSeconds ?? null,
+        });
+        return;
+      }
+      const statusCode = error instanceof GeminiApiError ? error.statusCode : 500;
       const message =
         error instanceof Error ? error.message : 'Unable to proofread script.';
       console.error('Stateless proofread error:', error);
@@ -1012,12 +1042,18 @@ export function createApiApp(): Express {
       });
       res.json(result);
     } catch (error: unknown) {
-      const statusCode =
-        error instanceof GeminiQuotaError
-          ? 429
-          : error instanceof GeminiApiError
-            ? error.statusCode
-            : 500;
+      if (error instanceof GeminiQuotaError) {
+        if (error.retryAfterSeconds && error.retryAfterSeconds > 0) {
+          res.setHeader('Retry-After', String(error.retryAfterSeconds));
+        }
+        res.status(429).json({
+          error: error.message,
+          code: error.code || 'RESOURCE_EXHAUSTED',
+          retryAfterSeconds: error.retryAfterSeconds ?? null,
+        });
+        return;
+      }
+      const statusCode = error instanceof GeminiApiError ? error.statusCode : 500;
       const message =
         error instanceof Error ? error.message : 'Unable to format script.';
       console.error('Stateless format error:', error);
@@ -1043,18 +1079,70 @@ export function createApiApp(): Express {
       const generated = await generateScenesFromScript(text, platformFormat);
       res.json({ scenes: generated });
     } catch (error: unknown) {
-      const statusCode =
-        error instanceof GeminiQuotaError
-          ? 429
-          : error instanceof GeminiApiError
-            ? error.statusCode
-            : 500;
+      if (error instanceof GeminiQuotaError) {
+        if (error.retryAfterSeconds && error.retryAfterSeconds > 0) {
+          res.setHeader('Retry-After', String(error.retryAfterSeconds));
+        }
+        res.status(429).json({
+          error: error.message,
+          code: error.code || 'RESOURCE_EXHAUSTED',
+          retryAfterSeconds: error.retryAfterSeconds ?? null,
+        });
+        return;
+      }
+      const statusCode = error instanceof GeminiApiError ? error.statusCode : 500;
       const message =
         error instanceof Error ? error.message : 'Unable to generate scenes.';
       console.error('Stateless scenes error:', error);
       res.status(statusCode).json({ error: message });
     }
   });
+
+  app.post(
+    '/api/ai/transliterate',
+    liveChunkRateLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const text = typeof req.body?.text === 'string' ? req.body.text : '';
+        const languageMode =
+          typeof req.body?.languageMode === 'string'
+            ? req.body.languageMode
+            : 'auto';
+        const force = Boolean(req.body?.force);
+
+        if (!text.trim()) {
+          res.json({ convertedText: text, changed: false });
+          return;
+        }
+
+        const result = await transliterateManglishToMalayalam({
+          text,
+          languageMode,
+          force,
+        });
+        res.json(result);
+      } catch (error: unknown) {
+        if (error instanceof GeminiQuotaError) {
+          if (error.retryAfterSeconds && error.retryAfterSeconds > 0) {
+            res.setHeader('Retry-After', String(error.retryAfterSeconds));
+          }
+          res.status(429).json({
+            error: error.message,
+            code: error.code || 'RESOURCE_EXHAUSTED',
+            retryAfterSeconds: error.retryAfterSeconds ?? null,
+          });
+          return;
+        }
+        const statusCode = error instanceof GeminiApiError ? error.statusCode : 500;
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Unable to convert Manglish to Malayalam.';
+        console.error('Stateless transliterate error:', error);
+        res.status(statusCode).json({ error: message });
+      }
+    }
+  );
 
   // --- STATELESS DOCUMENT EXPORT ENDPOINT ---
 

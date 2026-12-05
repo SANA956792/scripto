@@ -7,8 +7,10 @@ import {
   FileText,
   Film,
   Keyboard,
+  Languages,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Save,
   Sparkles,
   Trash2,
@@ -32,6 +34,10 @@ import {
   removeLocalScriptDraft,
   writeLocalScriptDraft,
 } from '../utils/scriptDraftStorage';
+import {
+  fallbackManglishToMalayalam,
+  hasLikelyManglish,
+} from '../utils/manglishTransliterator';
 
 interface ManualTextInputPanelProps {
   projects: ProjectSummary[];
@@ -86,6 +92,12 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
   );
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [autoManglishEnabled, setAutoManglishEnabled] = useState(true);
+  const [isTransliterating, setIsTransliterating] = useState(false);
+  const [undoManglishSnapshot, setUndoManglishSnapshot] = useState<{
+    previous: string;
+    converted: string;
+  } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const skipNextFetchForProjectIdRef = useRef<string | null>(null);
@@ -96,6 +108,9 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
   const languageModeRef = useRef<LanguageMode>('auto');
   const platformFormatRef = useRef<PlatformFormat>('youtube_video');
   const scriptTextRef = useRef('');
+  const autoManglishEnabledRef = useRef(true);
+  const manglishTimerRef = useRef<number | null>(null);
+  const lastSkippedManglishRef = useRef<string>('');
   const editRevisionRef = useRef(0);
   const savedRevisionRef = useRef(0);
   const inFlightSaveRef = useRef<Promise<string | null> | null>(null);
@@ -122,6 +137,10 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
   useEffect(() => {
     scriptTextRef.current = scriptText;
   }, [scriptText]);
+
+  useEffect(() => {
+    autoManglishEnabledRef.current = autoManglishEnabled;
+  }, [autoManglishEnabled]);
 
   const persistLocalDraft = useCallback(
     (dirty: boolean, projIdOverride?: string | null) => {
@@ -414,6 +433,12 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    if (manglishTimerRef.current) {
+      window.clearTimeout(manglishTimerRef.current);
+      manglishTimerRef.current = null;
+    }
+    lastSkippedManglishRef.current = '';
+    setUndoManglishSnapshot(null);
     skipNextFetchForProjectIdRef.current = null;
     setErrorMsg(null);
     setFormatSuccessMsg(null);
@@ -475,11 +500,161 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
     scheduleDebouncedAutoSave();
   }, [persistLocalDraft, scheduleDebouncedAutoSave]);
 
+  const runManglishConversion = useCallback(
+    async (options: { force?: boolean } = {}) => {
+      const snapshot = scriptTextRef.current;
+      if (!snapshot.trim()) return;
+      const lang = languageModeRef.current;
+      if (!options.force && !hasLikelyManglish(snapshot, lang)) {
+        return;
+      }
+      if (!options.force && snapshot === lastSkippedManglishRef.current) {
+        return;
+      }
+
+      setIsTransliterating(true);
+      try {
+        let convertedText = snapshot;
+        let changed = false;
+
+        try {
+          const res = await fetch('/api/ai/transliterate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: snapshot,
+              languageMode: lang,
+              force: Boolean(options.force),
+            }),
+          });
+          if (res.ok) {
+            const data = await parseJsonResponse<{
+              convertedText?: string;
+              changed?: boolean;
+            }>(res, 'Transliteration failed.');
+            if (typeof data.convertedText === 'string' && data.convertedText.trim()) {
+              convertedText = data.convertedText;
+              changed = Boolean(data.changed) && convertedText !== snapshot;
+            }
+          } else {
+            const fb = fallbackManglishToMalayalam(snapshot);
+            convertedText = fb;
+            changed = fb !== snapshot;
+          }
+        } catch {
+          const fb = fallbackManglishToMalayalam(snapshot);
+          convertedText = fb;
+          changed = fb !== snapshot;
+        }
+
+        if (!changed || !convertedText.trim()) {
+          lastSkippedManglishRef.current = scriptTextRef.current;
+          return;
+        }
+
+        const current = scriptTextRef.current;
+        const el = textareaRef.current;
+        const prevSelEnd = el?.selectionEnd ?? current.length;
+
+        let nextMerged: string | null = null;
+        if (current === snapshot) {
+          nextMerged = convertedText;
+        } else if (current.startsWith(snapshot)) {
+          const tail = current.slice(snapshot.length);
+          const needsSpace =
+            tail.length > 0 &&
+            !/^\s/.test(tail) &&
+            !/\s$/.test(convertedText) &&
+            /\s$/.test(snapshot);
+          nextMerged = convertedText + (needsSpace ? ' ' : '') + tail;
+        }
+
+        if (!nextMerged) {
+          // User edited earlier text in the middle; never overwrite their edits
+          return;
+        }
+
+        scriptTextRef.current = nextMerged;
+        setScriptText(nextMerged);
+        setUndoManglishSnapshot({
+          previous: snapshot,
+          converted: convertedText,
+        });
+        markManualDirtyAndScheduleSave();
+
+        window.requestAnimationFrame(() => {
+          const node = textareaRef.current;
+          if (!node || document.activeElement !== node) return;
+          const delta = convertedText.length - snapshot.length;
+          const nextCursor = Math.max(
+            0,
+            Math.min(nextMerged!.length, prevSelEnd + delta)
+          );
+          node.setSelectionRange(nextCursor, nextCursor);
+        });
+      } finally {
+        setIsTransliterating(false);
+      }
+    },
+    [markManualDirtyAndScheduleSave]
+  );
+
+  const scheduleAutoManglish = useCallback(
+    (nextText: string) => {
+      if (manglishTimerRef.current) {
+        window.clearTimeout(manglishTimerRef.current);
+        manglishTimerRef.current = null;
+      }
+      if (!autoManglishEnabledRef.current || languageModeRef.current === 'en') {
+        return;
+      }
+      if (!hasLikelyManglish(nextText, languageModeRef.current)) {
+        return;
+      }
+      const endedBoundary = /[\s.,?!;\n]$/.test(nextText);
+      const delayMs = endedBoundary ? 420 : 850;
+      manglishTimerRef.current = window.setTimeout(() => {
+        manglishTimerRef.current = null;
+        void runManglishConversion({ force: false });
+      }, delayMs);
+    },
+    [runManglishConversion]
+  );
+
   const handleTextChange = (val: string) => {
     scriptTextRef.current = val;
     setScriptText(val);
     setErrorMsg(null);
+    if (
+      undoManglishSnapshot &&
+      val !== undoManglishSnapshot.converted &&
+      !val.startsWith(undoManglishSnapshot.converted)
+    ) {
+      setUndoManglishSnapshot(null);
+    }
     markManualDirtyAndScheduleSave();
+    scheduleAutoManglish(val);
+  };
+
+  const handleUndoManglish = () => {
+    if (!undoManglishSnapshot) return;
+    if (manglishTimerRef.current) {
+      window.clearTimeout(manglishTimerRef.current);
+      manglishTimerRef.current = null;
+    }
+    const current = scriptTextRef.current;
+    const restored = current.startsWith(undoManglishSnapshot.converted)
+      ? undoManglishSnapshot.previous +
+        current.slice(undoManglishSnapshot.converted.length)
+      : undoManglishSnapshot.previous;
+    lastSkippedManglishRef.current = restored;
+    scriptTextRef.current = restored;
+    setScriptText(restored);
+    setUndoManglishSnapshot(null);
+    markManualDirtyAndScheduleSave();
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
   };
 
   const handleEdit = () => {
@@ -491,8 +666,14 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
   };
 
   const handleClear = () => {
+    if (manglishTimerRef.current) {
+      window.clearTimeout(manglishTimerRef.current);
+      manglishTimerRef.current = null;
+    }
     scriptTextRef.current = '';
     setScriptText('');
+    setUndoManglishSnapshot(null);
+    lastSkippedManglishRef.current = '';
     setIsEditing(true);
     setErrorMsg(null);
     setFormatSuccessMsg(null);
@@ -531,21 +712,29 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
     };
   }, [executeSerializedSave, saveStatus]);
 
+  const executeSerializedSaveRef = useRef(executeSerializedSave);
+  const flushPendingSaveSyncRef = useRef(flushPendingSaveSync);
+
+  useEffect(() => {
+    executeSerializedSaveRef.current = executeSerializedSave;
+    flushPendingSaveSyncRef.current = flushPendingSaveSync;
+  }, [executeSerializedSave, flushPendingSaveSync]);
+
   // Sync automatically when browser reconnects or tab/page hides/unmounts
   useEffect(() => {
     const handleOnline = () => {
       if (editRevisionRef.current > savedRevisionRef.current) {
         retryAttemptRef.current = 0;
-        void executeSerializedSave({ isAutoSave: true });
+        void executeSerializedSaveRef.current({ isAutoSave: true });
       }
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        flushPendingSaveSync(true);
+        flushPendingSaveSyncRef.current(true);
       }
     };
     const handlePageHide = () => {
-      flushPendingSaveSync(true);
+      flushPendingSaveSyncRef.current(true);
     };
 
     window.addEventListener('online', handleOnline);
@@ -559,9 +748,12 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
       if (retryTimerRef.current) {
         window.clearTimeout(retryTimerRef.current);
       }
-      flushPendingSaveSync(true);
+      if (manglishTimerRef.current) {
+        window.clearTimeout(manglishTimerRef.current);
+      }
+      flushPendingSaveSyncRef.current(true);
     };
-  }, [executeSerializedSave, flushPendingSaveSync]);
+  }, []);
 
   const handleSave = () => {
     if (debounceTimerRef.current) {
@@ -737,7 +929,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
               }
             }}
             placeholder="Script title (optional)"
-            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-900"
           />
           <select
             value={languageMode}
@@ -828,37 +1020,41 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
 
       {/* Text Editor Card */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-            <FileText className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <span>
-              {isEditing ? 'Script Editor (Multi-Paragraph)' : 'Saved Script'}
-            </span>
+        <div className="space-y-3 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+            <div className="flex items-center gap-2">
+              <FileText className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <span>
+                {isEditing ? 'Script Editor (Multi-Paragraph)' : 'Saved Script'}
+              </span>
+            </div>
 
-            {saveStatus === 'saving' && (
-              <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                Saving...
-              </span>
-            )}
-            {saveStatus === 'saved' && (
-              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
-                <Check className="h-3 w-3" />
-                All changes saved
-              </span>
-            )}
-            {saveStatus === 'error' && (
-              <button
-                type="button"
-                onClick={handleRetrySave}
-                title={saveErrorDetail || 'Click to retry saving'}
-                className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-900/60"
-              >
-                <AlertCircle className="h-3 w-3" />
-                Save failed – Retry
-                <RefreshCw className="h-2.5 w-2.5" />
-              </button>
-            )}
+            <div className="flex min-h-[22px] items-center">
+              {saveStatus === 'saving' && (
+                <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Saving...
+                </span>
+              )}
+              {saveStatus === 'saved' && (
+                <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                  <Check className="h-3 w-3" />
+                  All changes saved
+                </span>
+              )}
+              {saveStatus === 'error' && (
+                <button
+                  type="button"
+                  onClick={handleRetrySave}
+                  title={saveErrorDetail || 'Click to retry saving'}
+                  className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-900/60"
+                >
+                  <AlertCircle className="h-3 w-3" />
+                  Save failed – Retry
+                  <RefreshCw className="h-2.5 w-2.5" />
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -884,6 +1080,49 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
               <Trash2 className="h-3.5 w-3.5" />
               Clear
             </button>
+
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setAutoManglishEnabled((prev) => !prev)}
+              title="Automatically convert Manglish words (Malayalam typed in English letters) to Malayalam script while keeping English words"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                autoManglishEnabled && languageMode !== 'en'
+                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Languages className="h-3.5 w-3.5" />
+              Auto Manglish: {autoManglishEnabled && languageMode !== 'en' ? 'On' : 'Off'}
+            </button>
+
+            <button
+              type="button"
+              disabled={isTransliterating || !trimmedText || isLoadingProject}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void runManglishConversion({ force: true })}
+              title="Convert Manglish words in this script to Malayalam"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {isTransliterating ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Languages className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              )}
+              Manglish → മലയാളം
+            </button>
+
+            {undoManglishSnapshot && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleUndoManglish}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200 whitespace-nowrap"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Undo Manglish
+              </button>
+            )}
 
             <button
               type="button"
@@ -947,7 +1186,7 @@ export const ManualTextInputPanel: React.FC<ManualTextInputPanelProps> = ({
               }
             }}
             placeholder="Type your script here..."
-            className="malayalam-prose mt-4 min-h-[380px] w-full resize-y rounded-lg border border-slate-200 bg-slate-50 p-4 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="malayalam-prose mt-4 min-h-[380px] w-full resize-y rounded-lg border border-slate-200 bg-slate-50 p-4 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100 dark:focus:bg-slate-900"
           />
         ) : (
           <div

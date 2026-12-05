@@ -1794,4 +1794,62 @@ export async function markLocalReminderSent(
   });
 }
 
+export interface LocalBrandingRecord {
+  logoUrl: string;
+  isCustom: boolean;
+  mimeType: string;
+  originalFilename: string;
+  width: number | null;
+  height: number | null;
+  updatedAt: string;
+}
+
+const CUSTOM_BRANDING_META_KEY = 'studio_custom_branding';
+
+export async function getCustomBrandingLocal(): Promise<LocalBrandingRecord | null> {
+  try {
+    const entry = await getByKey<StoredMetaEntry>(
+      'meta',
+      CUSTOM_BRANDING_META_KEY
+    );
+    const val = entry?.value as Partial<LocalBrandingRecord> | undefined;
+    if (
+      val &&
+      typeof val.logoUrl === 'string' &&
+      val.logoUrl.length > 0 &&
+      typeof val.mimeType === 'string'
+    ) {
+      return {
+        logoUrl: val.logoUrl,
+        isCustom: Boolean(val.isCustom),
+        mimeType: val.mimeType,
+        originalFilename:
+          typeof val.originalFilename === 'string'
+            ? val.originalFilename
+            : 'Studio Logo',
+        width: typeof val.width === 'number' ? val.width : null,
+        height: typeof val.height === 'number' ? val.height : null,
+        updatedAt:
+          typeof val.updatedAt === 'string' ? val.updatedAt : 'custom',
+      };
+    }
+  } catch {
+    // Ignore IndexedDB read errors
+  }
+  return null;
+}
+
+export async function saveCustomBrandingLocal(
+  record: LocalBrandingRecord
+): Promise<void> {
+  await putRecord<StoredMetaEntry>('meta', {
+    key: CUSTOM_BRANDING_META_KEY,
+    value: record,
+  });
+}
+
+export async function clearCustomBrandingLocal(): Promise<void> {
+  await deleteRecord('meta', CUSTOM_BRANDING_META_KEY);
+}
+
 export { normalizeFormattedScriptSpacing };

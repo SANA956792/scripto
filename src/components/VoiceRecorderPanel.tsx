@@ -462,6 +462,8 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
       segments?: TranscriptSegment[];
       wordCount?: number;
       error?: string;
+      code?: string;
+      retryAfterSeconds?: number | null;
     };
     try {
       parsed = trimmed ? JSON.parse(trimmed) : {};
@@ -476,6 +478,19 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
       result.status >= 300 ||
       typeof parsed.originalText !== 'string'
     ) {
+      if (result.status === 429 || parsed.code === 'RESOURCE_EXHAUSTED') {
+        const waitSec =
+          typeof parsed.retryAfterSeconds === 'number' &&
+          parsed.retryAfterSeconds > 0
+            ? Math.ceil(parsed.retryAfterSeconds)
+            : null;
+        throw new Error(
+          parsed.error ||
+            `Gemini free-tier transcription quota reached (3 requests/min).${
+              waitSec ? ` Please wait about ${waitSec}s and click Retry.` : ' Please wait a short moment and try again.'
+            } Your audio remains safely saved.`
+        );
+      }
       throw new Error(
         parsed.error || `Audio transcription failed (HTTP ${result.status}).`
       );
@@ -659,7 +674,7 @@ export const VoiceRecorderPanel: React.FC<VoiceRecorderPanelProps> = ({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g., Kerala Tech Podcast Episode 12"
-              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 caret-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:caret-slate-100"
             />
           </div>
 
