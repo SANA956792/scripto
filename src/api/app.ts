@@ -20,6 +20,7 @@ import {
   generateProofreadCorrections,
   generateScenesFromScript,
   transcribeAudioFile,
+  transcribeLiveAudioChunk,
 } from '../services/geminiService.ts';
 import {
   ensureVapidKeys,
@@ -185,6 +186,7 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 const aiRateLimiter = createRateLimiter(25, 60 * 1000);
+const liveChunkRateLimiter = createRateLimiter(120, 60 * 1000);
 const uploadRateLimiter = createRateLimiter(30, 60 * 1000);
 
 const upload = multer({
@@ -597,6 +599,20 @@ export function createApiApp(): Express {
     res.json({ status: 'ok', service: 'Scripto' });
   });
 
+  // Live dictation transport & runtime capability discovery (never exposes secrets)
+  app.get('/api/live-dictation/config', (_req: Request, res: Response) => {
+    const configuredWsUrl = (process.env.LIVE_DICTATION_WS_URL || '').trim();
+    const wsSupported = !IS_VERCEL || Boolean(configuredWsUrl);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      runtime: IS_VERCEL ? 'vercel' : 'node',
+      wsSupported,
+      wsUrl: configuredWsUrl || null,
+      httpChunkEndpoint: '/api/ai/live-chunk',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
+
   // Studio Branding endpoints (Header, Dashboard, Favicon, PWA Manifest)
   app.get('/api/branding', async (_req: Request, res: Response) => {
     try {
@@ -804,6 +820,66 @@ export function createApiApp(): Express {
   });
 
   // --- STATELESS AI PROCESSING ENDPOINTS (NO PERSONAL USER STORAGE ON SERVER) ---
+
+  app.post(
+    '/api/ai/live-chunk',
+    liveChunkRateLimiter,
+    (req: Request, res: Response, next: NextFunction) => {
+      upload.single('audio')(req, res, (err: unknown) => {
+        if (err) {
+          const message =
+            err instanceof Error ? err.message : 'Invalid live audio chunk.';
+          res.status(400).json({ error: message });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: Request, res: Response) => {
+      try {
+        const file = req.file;
+        if (!file || !file.buffer || file.size === 0) {
+          res.status(400).json({ error: 'No audio chunk was provided.' });
+          return;
+        }
+
+        const baseMime =
+          resolveUploadedAudioMime(file.mimetype, file.originalname) ||
+          'audio/wav';
+        const languageMode =
+          typeof req.body?.languageMode === 'string' &&
+          ['auto', 'ml', 'en', 'mixed'].includes(req.body.languageMode)
+            ? req.body.languageMode
+            : 'auto';
+        const previousContext =
+          typeof req.body?.previousContext === 'string'
+            ? req.body.previousContext.slice(-200)
+            : '';
+
+        const result = await transcribeLiveAudioChunk({
+          audioBuffer: file.buffer,
+          mimeType: baseMime,
+          languageMode,
+          previousContext,
+        });
+
+        res.json(result);
+      } catch (error: unknown) {
+        const statusCode =
+          error instanceof GeminiQuotaError
+            ? 429
+            : error instanceof GeminiApiError
+              ? error.statusCode
+              : 500;
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Live audio chunk transcription failed.';
+        console.error('Live chunk transcription error:', error);
+        res.status(statusCode).json({ error: message });
+      }
+    }
+  );
 
   app.post(
     '/api/ai/transcribe',

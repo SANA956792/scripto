@@ -482,6 +482,100 @@ export async function transcribeAudioFile(params: {
   };
 }
 
+export interface LiveChunkTranscriptionResult {
+  text: string;
+  empty: boolean;
+  detectedLanguage: 'malayalam' | 'english' | 'mixed';
+}
+
+export async function transcribeLiveAudioChunk(params: {
+  audioBuffer: Buffer;
+  mimeType: string;
+  languageMode: string;
+  previousContext?: string;
+}): Promise<LiveChunkTranscriptionResult> {
+  if (!params.audioBuffer || params.audioBuffer.length < 100) {
+    return { text: '', empty: true, detectedLanguage: 'english' };
+  }
+
+  const ai = getGeminiClient();
+  const normalizedMime = normalizeMimeType(params.mimeType);
+
+  const hintInstruction =
+    params.languageMode === 'ml'
+      ? 'The speaker is speaking Malayalam (may include occasional English words).'
+      : params.languageMode === 'en'
+        ? 'The speaker is speaking English.'
+        : params.languageMode === 'mixed'
+          ? 'The speaker is speaking mixed Malayalam and English (code-switching).'
+          : 'Automatically detect whether the speech is Malayalam, English, or mixed Malayalam-English.';
+
+  const contextLine =
+    params.previousContext && params.previousContext.trim()
+      ? `Recent previous words (context ONLY — DO NOT repeat these words in your output): "${params.previousContext.trim().slice(-160)}"`
+      : '';
+
+  const chunkPrompt = [
+    'Transcribe ONLY the newly spoken words in this short audio clip verbatim.',
+    hintInstruction,
+    contextLine,
+    'STRICT RULES:',
+    '1. Write all Malayalam words strictly in Malayalam Unicode script (മലയാളം, U+0D00–U+0D7F). NEVER transliterate Malayalam into English letters.',
+    '2. Write all English words in standard English letters.',
+    '3. NEVER output Hindi (Devanagari), Gurmukhi, Tamil, Kannada, Telugu, Arabic, or any unrelated script.',
+    '4. Output ONLY the newly spoken words from this clip without quotes, timestamps, labels, or commentary.',
+    '5. If the audio clip contains only silence, breathing, or background noise with no clear speech, output exactly [SILENCE].',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const response = await runWithTransientRetry(async () => {
+      return ai.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: normalizedMime,
+                data: params.audioBuffer.toString('base64'),
+              },
+            },
+            { text: chunkPrompt },
+          ],
+        },
+      });
+    });
+
+    let text = (response.text ?? '')
+      .replace(/^```(?:text|markdown)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    if (!text || text === '[SILENCE]' || /^\[silence\]$/i.test(text)) {
+      return { text: '', empty: true, detectedLanguage: 'english' };
+    }
+
+    text = text.replace(/\[SILENCE\]/gi, '').trim();
+    if (!text) {
+      return { text: '', empty: true, detectedLanguage: 'english' };
+    }
+
+    const hasMalayalam = /[\u0D00-\u0D7F]/.test(text);
+    const hasLatin = /[A-Za-z]/.test(text);
+    const detectedLanguage: 'malayalam' | 'english' | 'mixed' =
+      hasMalayalam && hasLatin ? 'mixed' : hasMalayalam ? 'malayalam' : 'english';
+
+    return {
+      text,
+      empty: false,
+      detectedLanguage,
+    };
+  } catch (err) {
+    throw classifyGeminiFailure(err);
+  }
+}
+
 export interface GeneratedCorrection {
   category:
     | 'malayalam_spelling'

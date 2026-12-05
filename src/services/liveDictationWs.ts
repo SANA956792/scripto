@@ -405,6 +405,15 @@ export function attachLiveDictationWebSocket(server: http.Server) {
               : []
           );
 
+          const liveLanguageCodes =
+            payload.languageMode === 'ml'
+              ? ['ml-IN']
+              : payload.languageMode === 'en'
+                ? ['en-US']
+                : payload.languageMode === 'mixed'
+                  ? ['ml-IN', 'en-US']
+                  : [];
+
           const connectWithVersion = async (version: 'v1beta' | 'v1alpha') => {
             const ai = getLiveGeminiClient(version);
             let sessionEstablished = false;
@@ -413,7 +422,7 @@ export function attachLiveDictationWebSocket(server: http.Server) {
               config: {
                 responseModalities: [Modality.TEXT],
                 inputAudioTranscription: {
-                  languageCodes: [],
+                  languageCodes: liveLanguageCodes,
                 },
               },
               callbacks: {

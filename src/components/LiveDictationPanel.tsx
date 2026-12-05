@@ -187,6 +187,59 @@ function encodeFloat32ToPcm16Base64(
   return btoa(binary);
 }
 
+interface DictationTransportConfig {
+  runtime?: 'node' | 'vercel';
+  wsSupported: boolean;
+  wsUrl: string | null;
+  httpChunkEndpoint: string;
+  geminiConfigured: boolean;
+}
+
+function resampleFloat32To16kInt16(
+  input: Float32Array,
+  inputSampleRate: number
+): Int16Array {
+  const targetSampleRate = 16000;
+  if (inputSampleRate === targetSampleRate) {
+    return float32ToInt16(input);
+  }
+  const ratio = inputSampleRate / targetSampleRate;
+  const newLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Int16Array(newLength);
+  for (let i = 0; i < newLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx] ?? 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? 0;
+    const sample = s0 + (s1 - s0) * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+  return out;
+}
+
+function computeAudioRms(samples: Float32Array): number {
+  if (!samples.length) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    sumSq += samples[i] * samples[i];
+  }
+  return Math.sqrt(sumSq / samples.length);
+}
+
+function appendSpokenTextLocal(existing: string, incoming: string): string {
+  const cleanIncoming = incoming.trim();
+  if (!cleanIncoming) return existing;
+  if (!existing.trim()) return cleanIncoming;
+  const endsWithSpaceOrNewline = /[\s\n]$/.test(existing);
+  const startsWithPunctuation = /^[,.;:!?)]/.test(cleanIncoming);
+  if (endsWithSpaceOrNewline || startsWithPunctuation) {
+    return existing + cleanIncoming;
+  }
+  return `${existing} ${cleanIncoming}`;
+}
+
 export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   projectId,
   initialTitle,
@@ -278,6 +331,20 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
   // Refs for audio callbacks, serialized auto-save & reconnection (avoid stale closures)
   const wsRef = useRef<WebSocket | null>(null);
   const wsAuthenticatedRef = useRef(false);
+  const transportModeRef = useRef<'ws' | 'http-chunk'>('ws');
+  const httpChunkUrlRef = useRef<string>('/api/ai/live-chunk');
+  const httpPreRollFrameRef = useRef<Int16Array | null>(null);
+  const httpBufferedPcmRef = useRef<Int16Array[]>([]);
+  const httpBufferedSamplesRef = useRef(0);
+  const httpHasSpeechRef = useRef(false);
+  const httpLastSpeechAtRef = useRef(0);
+  const httpFirstSpeechAtRef = useRef(0);
+  const httpUploadChainRef = useRef<Promise<void>>(Promise.resolve());
+  const httpSentenceBufferRef = useRef('');
+  const httpLastChunkAtRef = useRef(0);
+  const httpLastFormatWordCountRef = useRef(0);
+  const httpLastFormatAtRef = useRef(0);
+  const httpAiQuotaPausedUntilRef = useRef(0);
   const statusRef = useRef<DictationStatus>('idle');
   const isPausedRef = useRef(false);
   const shouldKeepAliveRef = useRef(false);
@@ -594,14 +661,269 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     render();
   }, []);
 
-  const openWebSocketSession = useCallback(async (): Promise<void> => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setErrorCategory('network');
-      throw new Error(
-        'You are offline. Connect to the internet to start live voice dictation.'
-      );
-    }
+  const applyHttpTranscribedChunk = useCallback(
+    async (chunkText: string, detectedLangHint?: string) => {
+      const cleaned = chunkText.trim();
+      if (!cleaned) return;
 
+      const now = Date.now();
+      const pauseMs =
+        httpLastChunkAtRef.current > 0 ? now - httpLastChunkAtRef.current : 0;
+      httpLastChunkAtRef.current = now;
+
+      const nextOrig = appendSpokenTextLocal(originalTextRef.current, cleaned);
+      originalTextRef.current = nextOrig;
+      setOriginalText(nextOrig);
+
+      const nextFormatted = appendLiveParagraphChunk(
+        formattedTextRef.current || finalTextRef.current,
+        cleaned,
+        { pauseMs }
+      );
+      const nextFinal = appendLiveParagraphChunk(
+        finalTextRef.current || formattedTextRef.current,
+        cleaned,
+        { pauseMs }
+      );
+
+      formattedTextRef.current = nextFormatted;
+      finalTextRef.current = nextFinal;
+      setFormattedText(nextFormatted);
+      setFinalText(nextFinal);
+
+      const nextWords = countEditorWords(nextFormatted);
+      const nextLang = detectEditorLanguage(
+        nextFormatted,
+        detectedLangHint || languageModeRef.current
+      );
+      setWordCount(nextWords);
+      setDetectedLanguage(nextLang);
+      editRevisionRef.current += 1;
+      savedRevisionRef.current = editRevisionRef.current;
+      wsSyncedRevisionRef.current = editRevisionRef.current;
+      persistLocalDraft(false, activeProjIdRef.current);
+      setSaveStatus('saved');
+
+      const basis = nextFormatted || nextFinal || nextOrig;
+      const persistedLang = detectTextLanguage(basis);
+      if (activeTranscriptIdRef.current) {
+        await updateTranscript(activeTranscriptIdRef.current, {
+          originalText: nextOrig,
+          finalText: nextFinal,
+          formattedText: nextFormatted,
+          scriptFormatType: scriptFormatTypeRef.current,
+          detectedLanguage: persistedLang,
+          wordCount: countWords(basis),
+          segmentsJson: buildParagraphSegments(basis),
+        }).catch(() => undefined);
+      }
+
+      // Trigger non-blocking sentence proofreading & periodic formatting in serverless mode
+      if (Date.now() < httpAiQuotaPausedUntilRef.current) return;
+      httpSentenceBufferRef.current = appendSpokenTextLocal(
+        httpSentenceBufferRef.current,
+        cleaned
+      );
+      const bufferWords = countWords(httpSentenceBufferRef.current);
+      const hasSentenceEnd = /[.?!\u0964\n]$/.test(
+        httpSentenceBufferRef.current
+      );
+
+      if ((hasSentenceEnd && bufferWords >= 8) || bufferWords >= 24) {
+        const chunkToProofread = httpSentenceBufferRef.current;
+        httpSentenceBufferRef.current = '';
+        void fetch('/api/ai/proofread', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: chunkToProofread,
+            languageHint: persistedLang,
+            mode: 'live',
+          }),
+        })
+          .then(async (res) => {
+            if (res.status === 429) {
+              httpAiQuotaPausedUntilRef.current = Date.now() + 2 * 60 * 1000;
+              return;
+            }
+            if (!res.ok) return;
+            const data = (await res.json()) as {
+              corrections?: Array<{
+                category: CorrectionItem['category'];
+                originalSnippet: string;
+                suggestedSnippet: string;
+                reason: string;
+                isUncertain: boolean;
+              }>;
+            };
+            if (
+              Array.isArray(data.corrections) &&
+              data.corrections.length > 0 &&
+              activeProjIdRef.current &&
+              activeTranscriptIdRef.current
+            ) {
+              const saved = await replaceCorrectionsForTranscript(
+                activeProjIdRef.current,
+                activeTranscriptIdRef.current,
+                data.corrections,
+                { appendOnly: true }
+              );
+              setCorrectionsList(saved);
+            }
+          })
+          .catch(() => undefined);
+      }
+
+      const wordsSinceFormat = nextWords - httpLastFormatWordCountRef.current;
+      if (
+        nextWords >= 12 &&
+        wordsSinceFormat >= 28 &&
+        now - httpLastFormatAtRef.current >= 14_000 &&
+        editRevisionRef.current <= wsSyncedRevisionRef.current
+      ) {
+        httpLastFormatWordCountRef.current = nextWords;
+        httpLastFormatAtRef.current = now;
+        const snapshotAtStart = nextFinal;
+        const revAtStart = editRevisionRef.current;
+        void fetch('/api/ai/format', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: snapshotAtStart,
+            languageMode: persistedLang,
+            platformFormat: platformFormatRef.current,
+            mode: 'live',
+          }),
+        })
+          .then(async (res) => {
+            if (res.status === 429) {
+              httpAiQuotaPausedUntilRef.current = Date.now() + 2 * 60 * 1000;
+              return;
+            }
+            if (!res.ok) return;
+            const data = (await res.json()) as {
+              formattedText?: string;
+              detectedFormat?: ScriptFormatType;
+            };
+            if (
+              typeof data.formattedText === 'string' &&
+              data.formattedText.trim() &&
+              editRevisionRef.current === revAtStart
+            ) {
+              formattedTextRef.current = data.formattedText;
+              setFormattedText(data.formattedText);
+              if (data.detectedFormat) {
+                setScriptFormatType(data.detectedFormat);
+              }
+              if (activeTranscriptIdRef.current) {
+                await updateTranscript(activeTranscriptIdRef.current, {
+                  formattedText: data.formattedText,
+                  scriptFormatType:
+                    data.detectedFormat || scriptFormatTypeRef.current,
+                }).catch(() => undefined);
+              }
+            }
+          })
+          .catch(() => undefined);
+      }
+    },
+    [persistLocalDraft]
+  );
+
+  const flushHttpAudioBuffer = useCallback(
+    (force = false): Promise<void> => {
+      const minSamples = force ? 3200 : 6400; // ~0.2s on force flush, ~0.4s normally at 16kHz
+      if (
+        !httpHasSpeechRef.current ||
+        httpBufferedSamplesRef.current < minSamples ||
+        httpBufferedPcmRef.current.length === 0
+      ) {
+        if (force) {
+          httpBufferedPcmRef.current = [];
+          httpBufferedSamplesRef.current = 0;
+          httpHasSpeechRef.current = false;
+          httpFirstSpeechAtRef.current = 0;
+          httpLastSpeechAtRef.current = 0;
+        }
+        return httpUploadChainRef.current;
+      }
+
+      const chunksToSend = httpBufferedPcmRef.current;
+      httpBufferedPcmRef.current = [];
+      httpBufferedSamplesRef.current = 0;
+      httpHasSpeechRef.current = false;
+      httpFirstSpeechAtRef.current = 0;
+      httpLastSpeechAtRef.current = 0;
+
+      const wavBlob = encodeInt16ChunksToWavBlob(chunksToSend, 16000);
+      const targetEndpoint = httpChunkUrlRef.current || '/api/ai/live-chunk';
+
+      httpUploadChainRef.current = httpUploadChainRef.current
+        .then(async () => {
+          if (wavBlob.size <= 44) return;
+          setInterimText('Transcribing speech...');
+          const form = new FormData();
+          form.append('audio', wavBlob, 'live-chunk.wav');
+          form.append('languageMode', languageModeRef.current);
+          const recentWords = (
+            finalTextRef.current ||
+            formattedTextRef.current ||
+            originalTextRef.current
+          ).slice(-160);
+          if (recentWords) {
+            form.append('previousContext', recentWords);
+          }
+
+          const res = await fetch(targetEndpoint, {
+            method: 'POST',
+            body: form,
+          });
+          const data = await parseJsonResponse<{
+            text?: string;
+            empty?: boolean;
+            detectedLanguage?: string;
+          }>(res, 'Live speech transcription failed.');
+
+          if (data.text && data.text.trim()) {
+            await applyHttpTranscribedChunk(
+              data.text.trim(),
+              data.detectedLanguage
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Live dictation request failed.';
+          const lower = msg.toLowerCase();
+          if (
+            lower.includes('api key') ||
+            lower.includes('gemini') ||
+            lower.includes('not configured')
+          ) {
+            shouldKeepAliveRef.current = false;
+            wsAuthenticatedRef.current = false;
+            setErrorCategory('ai');
+            setErrorMsg(msg);
+            updateStatus('error');
+          } else if (lower.includes('quota') || lower.includes('429')) {
+            setQuotaNotice(msg);
+          } else {
+            setErrorCategory('network');
+            setErrorMsg(msg);
+          }
+        })
+        .finally(() => {
+          setInterimText('');
+        });
+
+      return httpUploadChainRef.current;
+    },
+    [applyHttpTranscribedChunk]
+  );
+
+  const ensureLocalLiveProjectReady = useCallback(async () => {
     if (!activeProjIdRef.current || !activeTranscriptIdRef.current) {
       const ensured = await ensureProjectAndTranscriptForLive({
         projectId: activeProjIdRef.current,
@@ -621,37 +943,53 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         onProjectCreated(ensured.project.id);
       }
     }
+  }, [onProjectCreated, projectId]);
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/dictation`;
-
-    return new Promise<void>((resolve, reject) => {
-      wsAuthenticatedRef.current = false;
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-      let settled = false;
-
-      ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: 'start',
-            languageMode: languageModeRef.current,
-            platformFormat: platformFormatRef.current,
-            originalText: originalTextRef.current,
-            finalText: finalTextRef.current || formattedTextRef.current,
-            formattedText: formattedTextRef.current || finalTextRef.current,
-            scriptFormatType: scriptFormatTypeRef.current,
-            segments: buildParagraphSegments(
-              formattedTextRef.current ||
-                finalTextRef.current ||
-                originalTextRef.current
-            ),
-            existingCorrectionKeys: correctionsListRef.current.map(
-              (c) => `${c.originalSnippet}:::${c.suggestedSnippet}`
-            ),
-          })
+  const openWebSocketSession = useCallback(
+    async (explicitWsUrl?: string): Promise<void> => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setErrorCategory('network');
+        throw new Error(
+          'You are offline. Connect to the internet to start live voice dictation.'
         );
-      };
+      }
+
+      await ensureLocalLiveProjectReady();
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl =
+        explicitWsUrl && explicitWsUrl.trim()
+          ? explicitWsUrl.trim()
+          : `${protocol}//${window.location.host}/ws/dictation`;
+
+      return new Promise<void>((resolve, reject) => {
+        transportModeRef.current = 'ws';
+        wsAuthenticatedRef.current = false;
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+        let settled = false;
+
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({
+              type: 'start',
+              languageMode: languageModeRef.current,
+              platformFormat: platformFormatRef.current,
+              originalText: originalTextRef.current,
+              finalText: finalTextRef.current || formattedTextRef.current,
+              formattedText: formattedTextRef.current || finalTextRef.current,
+              scriptFormatType: scriptFormatTypeRef.current,
+              segments: buildParagraphSegments(
+                formattedTextRef.current ||
+                  finalTextRef.current ||
+                  originalTextRef.current
+              ),
+              existingCorrectionKeys: correctionsListRef.current.map(
+                (c) => `${c.originalSnippet}:::${c.suggestedSnippet}`
+              ),
+            })
+          );
+        };
 
       ws.onmessage = (event) => {
         let msg: Record<string, unknown>;
@@ -941,7 +1279,104 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
         }
       };
     });
-  }, [onProjectCreated, persistLocalDraft, projectId]);
+  }, [ensureLocalLiveProjectReady, persistLocalDraft]);
+
+  const startHttpChunkDictationSession = useCallback(
+    async (endpoint = '/api/ai/live-chunk'): Promise<void> => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setErrorCategory('network');
+        throw new Error(
+          'You are offline. Connect to the internet to start live voice dictation.'
+        );
+      }
+      await ensureLocalLiveProjectReady();
+      transportModeRef.current = 'http-chunk';
+      httpChunkUrlRef.current = endpoint;
+      httpPreRollFrameRef.current = null;
+      httpBufferedPcmRef.current = [];
+      httpBufferedSamplesRef.current = 0;
+      httpHasSpeechRef.current = false;
+      httpFirstSpeechAtRef.current = 0;
+      httpLastSpeechAtRef.current = 0;
+      httpSentenceBufferRef.current = '';
+      httpLastFormatWordCountRef.current = countEditorWords(
+        finalTextRef.current || formattedTextRef.current
+      );
+      wsAuthenticatedRef.current = true;
+      reconnectAttemptsRef.current = 0;
+      wsSyncedRevisionRef.current = editRevisionRef.current;
+      setErrorCategory(null);
+      setErrorMsg(null);
+      updateStatus(isPausedRef.current ? 'paused' : 'listening');
+    },
+    [ensureLocalLiveProjectReady]
+  );
+
+  const connectLiveDictationSession = useCallback(async (): Promise<void> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorCategory('network');
+      throw new Error(
+        'You are offline. Connect to the internet to start live voice dictation.'
+      );
+    }
+
+    const envWsUrl = (
+      (import.meta as unknown as { env?: Record<string, string | undefined> })
+        .env?.VITE_LIVE_DICTATION_WS_URL || ''
+    ).trim();
+
+    let config: DictationTransportConfig | null = null;
+    try {
+      const res = await fetch('/api/live-dictation/config', {
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        config = (await res.json()) as DictationTransportConfig;
+      }
+    } catch {
+      // Ignore network discovery error; WebSocket / HTTP attempts below will report real error
+    }
+
+    if (config && !config.geminiConfigured) {
+      setErrorCategory('ai');
+      throw new Error(
+        'AI live transcription is not configured. Please add GEMINI_API_KEY in deployment environment variables.'
+      );
+    }
+
+    const resolvedChunkEndpoint =
+      config?.httpChunkEndpoint || '/api/ai/live-chunk';
+    const explicitWsUrl = envWsUrl || config?.wsUrl || undefined;
+
+    if (config && !config.wsSupported && !explicitWsUrl) {
+      await startHttpChunkDictationSession(resolvedChunkEndpoint);
+      return;
+    }
+
+    try {
+      await openWebSocketSession(explicitWsUrl);
+    } catch (wsErr: unknown) {
+      // On serverless hosts (like Vercel without an external WS service),
+      // WebSocket upgrades fail immediately on initial handshake even though HTTPS /api/ai/live-chunk works.
+      const canFallbackToHttp =
+        (typeof navigator === 'undefined' || navigator.onLine) &&
+        !explicitWsUrl &&
+        Boolean(resolvedChunkEndpoint);
+
+      if (canFallbackToHttp) {
+        try {
+          const probeRes = await fetch('/api/health', { cache: 'no-store' });
+          if (probeRes.ok) {
+            await startHttpChunkDictationSession(resolvedChunkEndpoint);
+            return;
+          }
+        } catch {
+          // Backend itself is unreachable -> propagate real network error
+        }
+      }
+      throw wsErr;
+    }
+  }, [openWebSocketSession, startHttpChunkDictationSession]);
 
   const startAudioCapture = useCallback(async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1004,11 +1439,54 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
     processor.onaudioprocess = (event) => {
       if (isPausedRef.current || !wsAuthenticatedRef.current) return;
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const channelData = event.inputBuffer.getChannelData(0);
       // Capture exact spoken PCM frames directly on the active audio pipeline
       recordedPcmChunksRef.current.push(float32ToInt16(channelData));
+
+      if (transportModeRef.current === 'http-chunk') {
+        const pcm16k = resampleFloat32To16kInt16(
+          channelData,
+          audioCtx.sampleRate
+        );
+        const rms = computeAudioRms(channelData);
+        const now = Date.now();
+        const isSpeech = rms > 0.012;
+
+        if (isSpeech) {
+          if (!httpHasSpeechRef.current) {
+            httpHasSpeechRef.current = true;
+            httpFirstSpeechAtRef.current = now;
+            if (httpPreRollFrameRef.current) {
+              httpBufferedPcmRef.current.push(httpPreRollFrameRef.current);
+              httpBufferedSamplesRef.current +=
+                httpPreRollFrameRef.current.length;
+              httpPreRollFrameRef.current = null;
+            }
+          }
+          httpLastSpeechAtRef.current = now;
+        }
+
+        if (httpHasSpeechRef.current) {
+          httpBufferedPcmRef.current.push(pcm16k);
+          httpBufferedSamplesRef.current += pcm16k.length;
+
+          const silenceDuration = now - httpLastSpeechAtRef.current;
+          const utteranceDuration = now - httpFirstSpeechAtRef.current;
+          if (
+            (silenceDuration >= 650 && utteranceDuration >= 450) ||
+            utteranceDuration >= 4500
+          ) {
+            void flushHttpAudioBuffer(false);
+          }
+        } else {
+          // Keep 1 recent frame (~256ms) as pre-roll so word starts aren't clipped
+          httpPreRollFrameRef.current = pcm16k;
+        }
+        return;
+      }
+
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const base64Pcm = encodeFloat32ToPcm16Base64(
         channelData,
         audioCtx.sampleRate
@@ -1017,7 +1495,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     };
 
     requestAnimationFrame(drawWaveform);
-  }, [drawWaveform]);
+  }, [drawWaveform, flushHttpAudioBuffer]);
 
   const saveManualDraftToDb = useCallback(
     async (options?: {
@@ -1289,7 +1767,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
     try {
       await startAudioCapture();
-      await openWebSocketSession();
+      await connectLiveDictationSession();
       timerIntervalRef.current = window.setInterval(() => {
         if (!isPausedRef.current && wsAuthenticatedRef.current) {
           setElapsedSeconds((prev) => {
@@ -1363,7 +1841,9 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       );
     }
     updateStatus('paused');
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (transportModeRef.current === 'http-chunk') {
+      void flushHttpAudioBuffer(true);
+    } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'flush' }));
     }
   };
@@ -1378,6 +1858,13 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     if (editRevisionRef.current > savedRevisionRef.current) {
       await saveManualDraftToDb({ refresh: false });
     }
+
+    if (transportModeRef.current === 'http-chunk') {
+      wsAuthenticatedRef.current = true;
+      updateStatus('listening');
+      return;
+    }
+
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsSyncedRevisionRef.current = editRevisionRef.current;
       wsRef.current.send(
@@ -1395,7 +1882,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       updateStatus('reconnecting');
       try {
-        await openWebSocketSession();
+        await connectLiveDictationSession();
       } catch (err: unknown) {
         setErrorMsg(
           err instanceof Error
@@ -1412,10 +1899,8 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
 
   const handleStop = useCallback(async () => {
     shouldKeepAliveRef.current = false;
-    wsAuthenticatedRef.current = false;
     isPausedRef.current = false;
     setErrorCategory(null);
-    setInterimText('');
     stopTimers();
 
     // Snapshot lossless WAV immediately so Download Audio works right away
@@ -1429,6 +1914,12 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
     }
 
     stopAudioPipeline();
+
+    if (transportModeRef.current === 'http-chunk') {
+      await flushHttpAudioBuffer(true).catch(() => undefined);
+    }
+    wsAuthenticatedRef.current = false;
+    setInterimText('');
 
     if (wsRef.current) {
       try {
@@ -1508,13 +1999,20 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       if (
         shouldKeepAliveRef.current &&
         !isPausedRef.current &&
-        (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN)
+        (transportModeRef.current === 'http-chunk' ||
+          !wsRef.current ||
+          wsRef.current.readyState !== WebSocket.OPEN)
       ) {
         setErrorMsg(null);
         setErrorCategory(null);
         reconnectAttemptsRef.current = 0;
+        if (transportModeRef.current === 'http-chunk') {
+          wsAuthenticatedRef.current = true;
+          updateStatus('listening');
+          return;
+        }
         updateStatus('reconnecting');
-        openWebSocketSession().catch((err) => {
+        connectLiveDictationSession().catch((err) => {
           setErrorMsg(
             err instanceof Error
               ? err.message
@@ -1530,12 +2028,22 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
     };
-  }, [openWebSocketSession]);
+  }, [connectLiveDictationSession]);
 
-  // Clean teardown on unmount (flushes any unsaved edits safely)
+  const flushPendingSaveSyncRef = useRef(flushPendingSaveSync);
+  const stopAudioPipelineRef = useRef(stopAudioPipeline);
+  const stopTimersRef = useRef(stopTimers);
+
+  useEffect(() => {
+    flushPendingSaveSyncRef.current = flushPendingSaveSync;
+    stopAudioPipelineRef.current = stopAudioPipeline;
+    stopTimersRef.current = stopTimers;
+  }, [flushPendingSaveSync, stopAudioPipeline, stopTimers]);
+
+  // Clean teardown strictly on unmount (never kill active live session when projectId updates)
   useEffect(() => {
     return () => {
-      flushPendingSaveSync(true);
+      flushPendingSaveSyncRef.current(true);
       if (wsSyncDebounceRef.current) {
         window.clearTimeout(wsSyncDebounceRef.current);
       }
@@ -1544,8 +2052,8 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       }
       shouldKeepAliveRef.current = false;
       wsAuthenticatedRef.current = false;
-      stopTimers();
-      stopAudioPipeline();
+      stopTimersRef.current();
+      stopAudioPipelineRef.current();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -1555,7 +2063,7 @@ export const LiveDictationPanel: React.FC<LiveDictationPanelProps> = ({
       }
       downloadUrlsToRevokeRef.current = [];
     };
-  }, [flushPendingSaveSync, stopAudioPipeline, stopTimers]);
+  }, []);
 
   // Proofreading & editing actions
   const handleRunManualProofread = async () => {
